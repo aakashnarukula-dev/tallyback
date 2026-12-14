@@ -70,6 +70,7 @@ Redeploy the API after adding the key. Truecaller mobile-web verification runs o
 
 Payment approvals require a positive amount in whole paise. Values below one
 paisa are rejected instead of being saved as a zero-value payment.
+Use `npm ci` to install the pinned application and test dependencies.
 
 Every push to `main` runs lint, typecheck, unit tests and the Firestore rules tests in GitHub Actions (`.github/workflows/deploy.yml`), then deploys the Firestore rules, Storage rules and site to Firebase. Pull requests run the checks only. The deploy job needs these repository secrets and skips with a warning until they exist:
 
