@@ -68,6 +68,9 @@ Redeploy the API after adding the key. Truecaller mobile-web verification runs o
 
 ## Verification and deployment
 
+Payment approvals require a positive amount in whole paise. Values below one
+paisa are rejected instead of being saved as a zero-value payment.
+
 Every push to `main` runs lint, typecheck, unit tests and the Firestore rules tests in GitHub Actions (`.github/workflows/deploy.yml`), then deploys the Firestore rules, Storage rules and site to Firebase. Pull requests run the checks only. The deploy job needs these repository secrets and skips with a warning until they exist:
 
 - `FIREBASE_SERVICE_ACCOUNT_TALLY_BACK`: a service account JSON key for `tally-back` (`firebase init hosting:github` creates one) with the **Firebase Admin** role so it can publish rules as well as hosting.

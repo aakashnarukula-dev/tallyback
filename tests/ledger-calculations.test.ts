@@ -60,7 +60,9 @@ describe('partial repayment calculations', () => {
 
   it('rejects sub-paise payment amounts instead of silently rounding them', () => {
     expect(() => applyApprovedPayment(entry(), 0.009)).toThrow('two decimal places')
+    expect(() => applyApprovedPayment(entry(), 1e-9)).toThrow('two decimal places')
     expect(() => applyApprovedPayment(entry(), 10.001)).toThrow('two decimal places')
+    expect(applyApprovedPayment(entry(), 0.01)).toMatchObject({ paidAmount: 0.01 })
   })
 
   it('updates balance only for accepted requests', () => {

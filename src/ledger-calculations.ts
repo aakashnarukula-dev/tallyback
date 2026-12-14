@@ -3,7 +3,9 @@ import { LedgerEntry, LedgerEntryStatus } from './data'
 const moneyPrecision = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100
 
 export function hasValidMoneyPrecision(value: number) {
-  return Number.isFinite(value) && Math.abs(value * 100 - Math.round(value * 100)) < 0.000001
+  const paise = value * 100
+  const rounded = Math.round(paise)
+  return Number.isFinite(paise) && (value === 0 || rounded !== 0) && Math.abs(paise - rounded) < 0.000001
 }
 
 export function entryOriginalAmount(entry: Pick<LedgerEntry, 'amount' | 'originalAmount'>) {
