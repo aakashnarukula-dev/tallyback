@@ -13,7 +13,7 @@ const date = '2025-01-20'
 const text = 'INR 1,200.50 credited from Neha via UPI. UTR: 123456789012. Available balance INR 2000.'
 const connection = { email: 'test@example.com', token:'fixture', expires: Date.now()+60000 }
 const entry: LedgerEntry = {id:'one', amount:1500, lender:me, borrower:friend, date, method:'UPI', status:'open', occasion:'Dinner'}
-const item: Suggestion = { amount:1200.5, date, direction:'credit', method:'UPI', id:'id', key:'mock', bank:'hdfcbank.com',
+const item: Suggestion = { receivedAt:1737311400000, amount:1200.5, date, direction:'credit', method:'UPI', id:'id', key:'mock', bank:'hdfcbank.com',
   candidates:[friend,second], uncertain:true, excerpt:'INR 1,200.50 … credited', ai:'unclear' }
 const message = (body = text, from = 'alerts@hdfcbank.com', result = 'pass') => ({
   id: 'msg1', internalDate: '1737311400000',
@@ -75,6 +75,7 @@ describe('Read-only inbox', () => {
     const result = await scan(connection,'u',[friend], signal,cache)
     expect(result.failed).toBe(0)
     expect(result.items).toHaveLength(1)
+    expect(result.items[0].receivedAt).toEqual(1737311400000)
     expect(result.items[0]).not.toHaveProperty('context')
     expect(result.items[0]).not.toHaveProperty('reference')
     await scan(connection,'u',[friend],signal,cache)
@@ -254,6 +255,7 @@ describe('Home tuition receipts', () => {
     vi.spyOn(HTMLCanvasElement.prototype,'toDataURL').mockReturnValue('data:image/png;base64,YQ==')
     const onSave = vi.fn()
     render(<SuggestionRow item={result.items[0]} connection={connection} uid="test" owner={me} entries={[]} onSave={onSave} payments={[]} />)
+    expect(screen.getByText(/20 Jan 2025.*12:00 AM IST/i)).toBeTruthy()
     await userEvent.click(screen.getByText('Possibly Neha · 0002'))
     expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('')
     expect(screen.getByText(/convenience fee is excluded/)).toBeTruthy()

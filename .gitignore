@@ -11,3 +11,5 @@ firestore-debug.log
 .vercel
 .env*
 !.env.example
+
+functions/lib/

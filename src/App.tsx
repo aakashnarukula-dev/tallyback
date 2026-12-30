@@ -3560,7 +3560,7 @@ function PersonDrawer({
 const GmailPanel = lazy(() => import('./gmail/GmailPanel'))
 const GmailSettings = lazy(async () => ({ default: (await import('./gmail/GmailPanel')).GmailSettings }))
 
-function GmailDialog({ connections, onChange, onClose }: AccountSettings & {
+function GmailDialog({ uid, connections, onChange, onClose }: AccountSettings & {
   onClose: () => void
 }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -3583,7 +3583,7 @@ function GmailDialog({ connections, onChange, onClose }: AccountSettings & {
       <button className="icon-button" type="button" onClick={onClose} aria-label="Close Gmail settings"><X size={20} /></button>
     </div>
     <Suspense fallback={<p role="status">Opening Gmail settings…</p>}>
-      <GmailSettings connections={connections} onChange={onChange} />
+      <GmailSettings uid={uid} connections={connections} onChange={onChange} />
     </Suspense>
   </dialog>
 }
@@ -3646,8 +3646,35 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
   const [profileOpen, setProfileOpen] = useState(false)
   const [gmailOpen, setGmailOpen] = useState(false)
   const [gmailConnections, setGmailConnections] = useState<GmailConnection[]>([])
+  useEffect(() => {
+    if (!import.meta.env.VITE_GMAIL_OFFLINE_CLIENT_ID) return
+    const controller = new AbortController()
+    let running = false
+    async function restore() {
+      if (running || document.hidden) return
+      running = true
+      try {
+        const { restoreAccounts } = await import('./gmail/sync')
+        const accounts = await restoreAccounts(uid,controller.signal)
+        if (!controller.signal.aborted) setGmailConnections(current => accounts.map(next =>
+          current.find(old => old.savedId === next.savedId && old.expired === next.expired) ?? next))
+      } catch {
+        if (!controller.signal.aborted) setToast('Gmail sync unavailable. Check your connection and reopen your profile.')
+      } finally { running = false }
+    }
+    void restore()
+    document.addEventListener('visibilitychange',restore)
+    window.addEventListener('online',restore)
+    return () => {
+      controller.abort()
+      document.removeEventListener('visibilitychange',restore)
+      window.removeEventListener('online',restore)
+    }
+  }, [uid, gmailOpen])
   const endGmail = useCallback((message: string, expired?: GmailConnection) => {
-    setGmailConnections(current => expired ? current.filter(account => account !== expired) : [])
+    setGmailConnections(current => expired?.savedId
+      ? current.map(account => account === expired ? {...account, expired:true} : account)
+      : expired ? current.filter(account => account !== expired) : [])
     setToast(message)
   }, [])
   const [signingOutAll, setSigningOutAll] = useState(false)
@@ -4862,7 +4889,7 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
         onClose={() => setBulkPaymentOpen(false)}
         onSave={saveBulkLenderPayment}
       /> : null}
-      {gmailOpen && <GmailDialog connections={gmailConnections} onChange={setGmailConnections} onClose={() => {
+      {gmailOpen && <GmailDialog uid={uid} connections={gmailConnections} onChange={setGmailConnections} onClose={() => {
         setGmailOpen(false)
         requestAnimationFrame(() => profileMenuRef.current?.querySelector('button')?.focus())
       }} />}

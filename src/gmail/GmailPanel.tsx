@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronDown, LoaderCircle, Mail, RefreshCw } from 'lucide-react'
 import { normalizePhone, type Person } from '../data'
 import { money } from '../currency'
-import { authorize, type AccountSettings, type Connection, Expired, gmailClientId, loadIdentity, revoke, scan, type Suggestion } from './client'
+import { mailTime, authorize, type AccountSettings, type Connection, Expired, gmailClientId, loadIdentity, revoke, scan, type Suggestion } from './client'
+import { offlineClientId, connectSaved, disconnectSaved, scanSaved } from './sync'
 import { restore, watchDecisions } from './decisions'
 import { SuggestionRow, type Ledger } from './Review'
 
@@ -29,10 +30,16 @@ function Mailbox({ connection, uid, directory, end, refresh, report }: {
   }, [connection, report, results, busy, error, progress])
   useEffect(() => () => report(connection), [connection, report])
   useEffect(() => {
+    if (connection.expired) {
+      setResults(undefined)
+      setBusy(false)
+      setError('Access expired. Reconnect this inbox from your profile.')
+      return
+    }
     const controller = new AbortController()
     const signal = controller.signal
     const expire = () => end('A Gmail connection expired. Reconnect from your profile.', connection)
-    const timeout = window.setTimeout(expire, Math.max(0, connection.expires - Date.now()))
+    const timeout = connection.savedId ? undefined : window.setTimeout(expire, Math.max(0, connection.expires - Date.now()))
     if (cache.current.directory !== directory) {
       setResults(undefined)
       cache.current = { directory, items: new Map() }
@@ -47,7 +54,7 @@ function Mailbox({ connection, uid, directory, end, refresh, report }: {
       setProgress('')
       setError('')
       try {
-        const result = await scan(connection, uid, JSON.parse(directory), signal, cache.current.items,
+        const result = connection.savedId ? await scanSaved(connection, signal) : await scan(connection, uid, JSON.parse(directory), signal, cache.current.items,
           (done, total) => {
             if (!signal.aborted && (done % 5 === 0 || done === total)) setProgress(done + ' of ' + total)
           })
@@ -111,7 +118,7 @@ export default function GmailPanel({ connections, end, ...ledger }: Props & {
       merged.set(item.key, row)
     }
   }
-  const rows = decisions ? [...merged.values()].sort((a,b) => b.item.date.localeCompare(a.item.date)) : []
+  const rows = decisions ? [...merged.values()].sort((a,b) => b.item.receivedAt - a.item.receivedAt) : []
   const items = rows.filter(row => ![...row.keys].some(key => decisions?.has(key)))
   const skipped = rows.filter(row => ![...row.keys].some(key => decisions?.get(key) === 'added') &&
     [...row.keys].some(key => decisions?.get(key) === 'skipped'))
@@ -125,7 +132,7 @@ export default function GmailPanel({ connections, end, ...ledger }: Props & {
   const total = (direction: Suggestion['direction']) => money.format(clearMatches.reduce((sum, item) =>
     item.direction === direction ? sum + item.amount : sum, 0))
   return <section className="mail-panel" aria-label="Gmail suggestions">
-    {connections.map(connection => <Mailbox key={connection.email} {...{connection, uid, directory, end, refresh, report}} />)}
+    {connections.map(connection => <Mailbox key={connection.email + String(connection.expired)} {...{connection, uid, directory, end, refresh, report}} />)}
     <div className="mail-heading">
       <button className="mail-line mail-toggle" type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
         <Mail size={21} /><span>Gmail suggestions</span>
@@ -146,7 +153,7 @@ export default function GmailPanel({ connections, end, ...ledger }: Props & {
             return <small key={account.email}>
               {connections.length > 1 && 'Inbox ' + (i + 1) + ' · '}
               {state?.error || (!result || state.busy ? 'Checking recent alerts… ' + (state?.progress || '') :
-                result.count + ' emails checked' + (result.truncated ? ' (latest 300 only)' : '') +
+                result.count + ' emails checked · ' + mailTime(result.checkedAt) + (result.truncated ? ' (latest 300 only)' : '') +
                 (result.failed ? '. Could not read ' + result.failed + '. Refresh to retry.' : '.'))}
             </small>
           })}
@@ -161,7 +168,7 @@ export default function GmailPanel({ connections, end, ...ledger }: Props & {
         {skipped.length > 0 && <details>
           <summary>Skipped payments ({skipped.length})</summary>
           {skipped.map(({item, keys}) => <div className="mail-line" key={item.key}>
-            <span>{item.candidates[0].name} • {money.format(item.amount)}<small>{item.date}</small></span>
+            <span>{item.candidates[0].name} • {money.format(item.amount)}<small>{mailTime(item.receivedAt)}</small></span>
             <button type="button" className="secondary-button" onClick={() => restoreSkipped(keys)}>Restore</button>
           </div>)}
         </details>}
@@ -170,14 +177,14 @@ export default function GmailPanel({ connections, end, ...ledger }: Props & {
   </section>
 }
 
-export function GmailSettings({ connections, onChange }: AccountSettings) {
+export function GmailSettings({ uid, connections, onChange }: AccountSettings) {
   const [ready, setReady] = useState(false)
   const [action, setAction] = useState<'connect' | 'disconnect' | null>(null)
   const [notice, setNotice] = useState('')
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => pending.current?.abort(), [])
   useEffect(() => {
-    if (!gmailClientId) return
+    if (!offlineClientId && !gmailClientId) return
     let active = true
     loadIdentity().then(() => {
       if (active) setReady(true)
@@ -187,13 +194,19 @@ export function GmailSettings({ connections, onChange }: AccountSettings) {
     return () => { active = false }
   }, [])
 
-  async function connect() {
+  async function connect(replace?:string) {
     pending.current?.abort()
     const controller = new AbortController()
     pending.current = controller
     setAction('connect')
     setNotice('')
     try {
+      if (offlineClientId) {
+        const next = await connectSaved(uid,controller.signal,replace)
+        if (!controller.signal.aborted) onChange(current => current.some(a => a.savedId === next.savedId)
+          ? current.map(a => a.savedId === next.savedId ? next : a) : [...current, next])
+        return
+      }
       const next = await authorize(controller.signal)
       if (controller.signal.aborted) return
       const same = (account: Connection) => account.email.toLowerCase() === next.email.toLowerCase()
@@ -209,10 +222,13 @@ export function GmailSettings({ connections, onChange }: AccountSettings) {
   async function disconnect(connection: Connection) {
     if (action) return
     setAction('disconnect')
-    onChange(current => current.filter(account => account !== connection))
-    const removed = await revoke(connection).catch(() => false)
-    setNotice(removed ? 'Gmail disconnected.' : 'Disconnected from this tab. Remove remaining access in your Google Account.')
-    setAction(null)
+    try {
+      const removed = connection.savedId ? await disconnectSaved(connection) : await revoke(connection).catch(() => false)
+      onChange(current => current.filter(account => account.email !== connection.email))
+      setNotice(removed ? 'Gmail disconnected.' : 'Sync stopped. Remove remaining access in your Google Account.')
+    } catch {
+      setNotice('Could not disconnect Gmail. Retry or remove access in your Google Account.')
+    } finally { setAction(null) }
   }
 
   return <div className="mail-settings">
@@ -220,20 +236,25 @@ export function GmailSettings({ connections, onChange }: AccountSettings) {
     {connections.map((account, index) => (
       <div className="mail-account" key={account.email}>
         <Mail size={20} aria-hidden="true" />
-        <div><strong>{account.email}</strong><small>Inbox {index + 1} · Read-only access</small></div>
+        <div><strong>{account.email}</strong><small>Inbox {index + 1} · {account.expired ? 'Access expired' : account.savedId ? 'Auto-sync · Read-only' : 'Read-only access'}</small>
+          {account.expired && <button type="button" disabled={!ready || Boolean(action)} onClick={() => connect(account.savedId)}>Reconnect</button>}
+        </div>
         <button type="button" className="secondary-button" disabled={Boolean(action)}
           aria-label={'Disconnect Gmail ' + account.email} onClick={() => disconnect(account)}>Disconnect</button>
       </div>
     ))}
-    {connections.length > 0 && <p>Review payment suggestions on Dues. TallyBack checks each inbox every five minutes while this tab is active.</p>}
+    {offlineClientId ? <p>TallyBack checks each inbox every 15 minutes, even when the app is closed. Opening Dues also checks for new payments. Review suggestions before sharing.</p> :
+      connections.length > 0 && <p>Review payment suggestions on Dues. TallyBack checks each inbox every five minutes while this tab is active.</p>}
     {action === 'disconnect' ? <p role="status">Disconnecting…</p> : connections.length < 2 && <>
-      <p>Connect up to two accounts. Google grants read access to each mailbox. TallyBack checks the last 30 days of supported alerts and matches them to contacts and dues on this device.</p>
-      <p>On-device AI filters routine spending. Review each match before sharing the amount and receipt image. TallyBack cannot send or edit emails.</p>
-      {gmailClientId ? <button className="primary-button" type="button" disabled={!ready || Boolean(action)} onClick={connect}>
+      <p>Connect up to two accounts. Google grants read access to each mailbox. TallyBack checks the last 30 days of supported alerts and matches them to your contacts and dues.</p>
+      {offlineClientId ? <p>Connecting enables background access. TallyBack stores an encrypted Google authorization and up to 30 days of encrypted payment suggestions on its server. It cannot send or edit email.</p> :
+        <p>On-device AI filters routine spending. Review each match before sharing the amount and receipt image. TallyBack cannot send or edit emails.</p>}
+      {offlineClientId || gmailClientId ? <button className="primary-button" type="button" disabled={!ready || Boolean(action)} onClick={() => connect()}>
         {action ? 'Connecting…' : connections.length ? 'Add second Gmail account' : 'Connect Gmail'}
       </button> : <p>Google access is awaiting setup. You can still add payments manually.</p>}
     </>}
-    <small>Reloading or signing out clears both connections. Each account expires separately. Your phone sign-in stays separate.</small>
+    {offlineClientId ? <small>Sync stays on after sign-out. Disconnect an inbox to stop checks and delete its saved authorization and cached suggestions. Google may occasionally ask you to reconnect.</small> :
+      <small>Reloading or signing out clears both connections. Each account expires separately. Your phone sign-in stays separate.</small>}
     <small><a href="/privacy" target="_blank" rel="noreferrer">Privacy and supported banks</a> • <a href={manage} target="_blank" rel="noreferrer">Manage Google access</a></small>
   </div>
 }

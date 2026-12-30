@@ -303,6 +303,13 @@ try {
     status: 'open',
     occurredAt: serverTimestamp(),
   })
+  // Even the owner cannot read or replace server-managed Gmail credentials.
+  for (const client of [lenderDatabase, strangerDatabase]) {
+    const path = collection(client, 'gmailPrivate', lenderUid, 'gmailInboxes')
+    await assertFails(getDocs(path))
+    await assertFails(getDoc(doc(path, 'fake')))
+    await assertFails(setDoc(doc(path, 'fake'), {sealed:'fixture'}))
+  }
   const marker = (db, uid = lenderUid, id = 'a') => doc(db, 'users', uid, 'mailDecisions', id.repeat(64))
   const decision = { outcome: 'added', createdAt: serverTimestamp() }
   createDue.set(marker(lenderDatabase), decision)

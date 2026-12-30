@@ -6,6 +6,10 @@ export const gmailClientId: string = import.meta.env.VITE_GMAIL_CLIENT_ID || ''
 const scope = 'https://www.googleapis.com/auth/gmail.readonly'
 type Token = { access_token: string; expires_in: number; scope: string; error?: string }
 type Identity = {
+  initCodeClient(options: {
+    client_id:string; scope:string; ux_mode:'popup'; include_granted_scopes:false; select_account:true
+    callback(result:{code?:string}):void; error_callback():void
+  }): { requestCode():void }
   initTokenClient(options: {
     client_id: string; scope: string; include_granted_scopes: boolean
     callback(response: Token): void; error_callback(): void
@@ -27,11 +31,24 @@ export function loadIdentity() {
   return loading
 }
 
-export type Connection = { token: string; email: string; expires: number }
+export type Connection = { token: string; email: string; expires: number; uid?:string; savedId?:string; expired?:boolean }
 export type AccountSettings = {
+  uid: string
   connections: Connection[]
   onChange: (update: (current: Connection[]) => Connection[]) => void
 }
+export function requestOfflineCode(clientId:string) {
+  return new Promise<string>((resolve,reject) => {
+    const google = identity()
+    const fail = () => reject(new Error('Google sign-in was cancelled or blocked.'))
+    if (!google || !clientId) return fail()
+    google.initCodeClient({
+      client_id:clientId, scope, ux_mode:'popup', include_granted_scopes:false, select_account:true,
+      callback: response => response.code ? resolve(response.code) : fail(), error_callback:fail,
+    }).requestCode()
+  })
+}
+
 export function authorize(signal: AbortSignal): Promise<Connection> {
   return new Promise<Token>((resolve, reject) => {
     const google = identity()
@@ -98,7 +115,7 @@ async function request<T>(token: string, path: string, signal: AbortSignal): Pro
   return response.json()
 }
 
-async function get<T>(token: string, path: string, signal: AbortSignal): Promise<T> {
+export async function get<T>(token: string, path: string, signal: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try { return await request<T>(token, path, signal) }
     catch (error) {
@@ -126,7 +143,7 @@ type Part = {
 type Message = { id: string; internalDate: string; payload: Part; labelIds?: string[] }
 export type Suggestion = Omit<Transfer, 'context' | 'reference'> & {
   key: string; legacyKey?: string; id: string; bank: string; candidates: Person[]; uncertain: boolean
-  attachment?: Part; ai: string
+  receivedAt: number; attachment?: Part; ai: string
 }
 const header = (p: Part, name: string) => p.headers?.find(h => h.name.toLowerCase() === name)?.value || ''
 const bytes = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
@@ -196,6 +213,8 @@ export async function scan(connection: Connection, uid: string, contacts: Person
     ids.push(...(list.messages ?? []).map(message => message.id))
     page = list.nextPageToken || ''
   } while (page && ids.length < 300)
+  const listed = new Set(ids)
+  for (const id of cache.keys()) if (!listed.has(id)) cache.delete(id)
   const queue = ids.filter(id => !cache.has(id))
   let failed = 0
   let done = ids.length - queue.length
@@ -227,7 +246,7 @@ export async function scan(connection: Connection, uid: string, contacts: Person
         const shared = reference ? identity : /^<[^<>\s]+@[^<>\s]+>$/.test(messageId) ? 'mid:' + messageId : ''
         const key = shared ? await digest([uid, alert.bank, fields.direction, fields.amount, shared].join('|')) : legacyKey
         cache.set(id, { ...fields, ...matches, uncertain: matches.uncertain || ai === 'unclear',
-          ai, key, legacyKey, bank: alert.bank, id, attachment: alert.attachment })
+          receivedAt: Number(message.internalDate), ai, key, legacyKey, bank: alert.bank, id, attachment: alert.attachment })
       } catch (error) {
         if (signal.aborted || error instanceof Expired) throw error
         failed++
@@ -242,17 +261,21 @@ export async function scan(connection: Connection, uid: string, contacts: Person
     const s = cache.get(id)
     if (s && !suggestions.has(s.key)) suggestions.set(s.key, s)
   }
-  return { items: [...suggestions.values()], truncated: Boolean(page), failed, count: ids.length - failed }
+  return { checkedAt: Date.now(), items: [...suggestions.values()], truncated: Boolean(page), failed, count: ids.length - failed }
 }
 
-export async function originalImage(connection: Connection, item: Suggestion, signal: AbortSignal) {
+export async function attachmentContent(connection: Connection, item: Suggestion, signal: AbortSignal) {
   const part = item.attachment
   if (!part?.body || !part.mimeType) throw new Error('Image unavailable')
   const content = part.body.data || (await get<{data:string}>(connection.token,
     'messages/' + encodeURIComponent(item.id) + '/attachments/' + encodeURIComponent(part.body.attachmentId!), signal)).data
-  const data = bytes(content)
+  return content
+}
+
+export async function originalImage(connection: Connection, item: Suggestion, signal: AbortSignal, content?: string) {
+  const data = bytes(content ?? await attachmentContent(connection, item, signal))
   if (!data.length || data.length > 6000000) throw new Error('Image unavailable')
-  const bitmap = await createImageBitmap(new Blob([data], {type: part.mimeType}))
+  const bitmap = await createImageBitmap(new Blob([data], {type: item.attachment?.mimeType}))
   try {
     if (bitmap.width * bitmap.height > 24000000) throw new Error('Image too large')
     const canvas = document.createElement('canvas')
@@ -262,6 +285,14 @@ export async function originalImage(connection: Connection, item: Suggestion, si
     canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
     return canvas.toDataURL('image/jpeg', 0.9)
   } finally { bitmap.close() }
+}
+
+const ist = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric',
+  hour: 'numeric', minute: '2-digit', hour12: true,
+})
+export function mailTime(timestamp: number) {
+  return ist.format(timestamp).replace(/(am|pm)$/i, t => t.toUpperCase()) + ' IST'
 }
 
 export function alertImage(item: Suggestion) {
@@ -278,7 +309,7 @@ export function alertImage(item: Suggestion) {
   ctx.fillStyle = '#172337'
   ctx.fillText('“… ' + item.excerpt + ' …”', 40, 161, 875)
   ctx.font = '28px sans-serif'
-  ctx.fillText('Email received ' + item.date + ' (India)', 40, 240)
+  ctx.fillText('Email received ' + mailTime(item.receivedAt), 40, 240)
   ctx.fillText('Redacted by TallyBack. Verify against your bank records.', 40, 297, 875)
   return canvas.toDataURL('image/png')
 }

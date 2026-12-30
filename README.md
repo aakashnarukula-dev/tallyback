@@ -126,13 +126,42 @@ service account, client secret, admin token or Google sign-in provider.
    See https://developers.google.com/workspace/gmail/api/auth/scopes and
    https://developers.google.com/workspace/workspace-api-user-data-developer-policy.
 
-The visible tab checks up to 300 recent matching messages per inbox every
-five minutes, using separate in-memory access tokens. Reload or logout clears
-both. Each grant expires and can be disconnected independently. There is no background worker or
-refresh token. ChatGPT and paid AI APIs are not used. The local classifier
-uses fixed synthetic examples. A browser with an installed Prompt API model
-can additionally filter likely purchases. Never rely on an alert as bank
-verification. The email delivery date in India is an editable default.
+Each suggestion displays the Gmail delivery date and time in IST. It can
+differ from the bank posting time. The last completed check appears per inbox.
+The visible tab checks up to 300 matching messages from the last 30 days per
+inbox every five minutes. In tab-only mode each access token stays in memory.
+On-device classification uses synthetic examples and can use an installed
+browser language model. Background processing uses the same deterministic
+matching and spending filters without an external AI service.
+
+### Optional persistent connections
+
+Set up the Firebase backend before enabling the client. Only use a separate
+web OAuth client for the production origin, with the Gmail read-only scope.
+Google Testing grants for Gmail expire in seven days. Revocation or expiry
+requires the affected account to reconnect. The previous short-lived grants
+cannot be migrated silently. Update the privacy disclosure and obtain the
+applicable Google verification before broad distribution.
+
+- Store a JSON object with `id`, `secret` and `key` (an independent, random
+  32-byte base64 encryption key) via `firebase functions:secrets:set
+  TALLYBACK_GMAIL --data-file -`. Keep the key stable across client secret
+  changes. Replacing it requires migrating encrypted records first.
+- Run `npm ci`, `npm ci --prefix functions`, then `firebase deploy --project
+  tally-back --only firestore:indexes,functions:gmail`. The functions build
+  bundles the shared parser. The Firebase CLI deploys this codebase separately
+  from Hosting. Deploy it again when shared scanning logic changes.
+- Configure the public client ID in the GitHub Actions variable
+  `VITE_GMAIL_OFFLINE_CLIENT_ID` and run Check and deploy. Without it the
+  frontend keeps its original tab-only behavior. Never expose a client
+  secret, encryption key or refresh token through Vite or GitHub.
+- The server checks Firebase sessions and the verified number. Only Admin SDK
+  code can read encrypted grants and payment candidates under
+  `gmailPrivate/{uid}/gmailInboxes/{id}`. Scheduled checks run every 15
+  minutes and stop for expired, deleted or disabled accounts. The job picks
+  the oldest due inboxes first, up to 100 per run. Monitor backlog as usage
+  grows. Disconnect removes the grant and its cache and requests revocation
+  from Google. Sign-out alone leaves the user's opt-in active.
 
 For matching alerts, the user checks the participant number, chooses a due
 or a new loan, previews the image and explicitly confirms sharing. An original

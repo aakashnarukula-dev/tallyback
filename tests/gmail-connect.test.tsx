@@ -114,3 +114,32 @@ it('connects two inboxes through the profile and forgets only the selected accou
   expect(localStorage.length).toBe(0)
   expect(sessionStorage.length).toBe(0)
 })
+
+it('restores two saved accounts on a fresh app load and keeps the healthy one scanning after an expiry', async () => {
+  vi.resetModules()
+  vi.stubEnv('VITE_GMAIL_OFFLINE_CLIENT_ID','offline-fixture.apps.googleusercontent.com')
+  const {auth} = await import('../src/firebase')
+  auth!.currentUser!.getIdToken = vi.fn(async ()=>'firebase-test')
+  const {default: App} = await import('../src/App')
+  const requests: string[] = []
+  const accounts = [{id:'work',email:'work@example.com',expired:false},{id:'personal',email:'personal@example.com',expired:false}]
+  const fetch = vi.fn(async (_url:string, init: RequestInit) => {
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer firebase-test')
+    const {action,id} = JSON.parse(String(init.body))
+    requests.push(action + (id ? ':' + id : ''))
+    if (action === 'list') return Response.json(accounts)
+    if (action === 'scan' && id === 'work') return Response.json({error:'expired'},{status:409})
+    if (action === 'scan' && id === 'personal') return Response.json({checkedAt:1737311400000,count:12,failed:0,items:[]})
+    throw new Error('Unexpected action')
+  })
+  vi.stubGlobal('fetch',fetch)
+  for (let i=0;i<2;i++) {
+    const app = render(<App />)
+    expect(await screen.findByText(/Inbox 2 · 12 emails checked/)).toBeTruthy()
+    expect(await screen.findByText(/Inbox 1 · Access expired/)).toBeTruthy()
+    app.unmount()
+  }
+  expect(requests.filter(action => action === 'scan:personal')).toHaveLength(2)
+  expect(requests.filter(action => action === 'scan:work')).toHaveLength(2)
+  expect(localStorage.length + sessionStorage.length).toBe(0)
+})

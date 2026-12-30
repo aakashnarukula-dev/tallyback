@@ -177,6 +177,7 @@ type LocalModel = {
 // Optional second pass with the browser's installed model. Never download a
 // model automatically. A model cannot invent an amount, contact or ledger action.
 export async function classifyLocally(context: string, signal: AbortSignal) {
+  if (typeof window === 'undefined') return 'unavailable'
   const model = (window as Window & { LanguageModel?: LocalModel }).LanguageModel
   if (!model) return 'unavailable'
   try {

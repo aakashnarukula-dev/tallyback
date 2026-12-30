@@ -4,7 +4,8 @@ import { money } from '../currency'
 import { normalizePhone, type Person, type LedgerEntry, type RepaymentRequest } from '../data'
 import { entryRemainingAmount } from '../ledger-calculations'
 import { eligibleDues } from './analysis'
-import { alertImage, originalImage, type Connection, type Suggestion } from './client'
+import { mailTime, alertImage, originalImage, type Connection, type Suggestion } from './client'
+import { savedImage } from './sync'
 import { dismiss } from './decisions'
 
 export type Import = {
@@ -42,7 +43,8 @@ function Review({ item, owner, entries, payments, uid, onSave, connection }: Pro
   useEffect(() => {
     if (!useOriginal || original) return
     const controller = new AbortController()
-    originalImage(connection, item, controller.signal).then(data => {
+    const source = connection.savedId ? savedImage(connection,item.id,controller.signal) : Promise.resolve(undefined)
+    source.then(content => originalImage(connection, item, controller.signal, content)).then(data => {
       if (!controller.signal.aborted) setOriginal(data)
     }).catch(() => {
       if (!controller.signal.aborted) {
@@ -76,7 +78,7 @@ function Review({ item, owner, entries, payments, uid, onSave, connection }: Pro
       received ? 'Was this a repayment to you?' : 'What was this payment for?'}</p>
     {item.tuition && <p>Home tuition transfer to a number ending in {item.tuition.suffix}. Confirm the full number before continuing. The {money.format(item.tuition.fee)} convenience fee is excluded.</p>}
     {item.bankLabel && <p>Bank label “{item.bankLabel}” may be shortened. Verify the person in Gmail before choosing a number.</p>}
-    <small>{item.bank} • {item.date} • {item.method}</small>
+    <small>{item.bank} · {item.method} · Email received {mailTime(item.receivedAt)}</small>
     <a href={'https://mail.google.com/mail/?authuser=' + encodeURIComponent(connection.email) + '#all/' + encodeURIComponent(item.id)}
       target="_blank" rel="noreferrer">Check original in Gmail</a>
     <label>Who was it {received ? 'from' : 'for'}?
@@ -130,7 +132,9 @@ export function SuggestionRow(props: Props) {
   return <article className="mail-row">
     <button className="mail-line" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       <Icon size={20} /><span>{who}
-        <small>{item.uncertain ? 'Needs your input' : item.date}{props.inbox && ' · Inbox ' + props.inbox}</small></span>
+        <small><time dateTime={new Date(item.receivedAt).toISOString()} title="Email received">{mailTime(item.receivedAt)}</time>
+          {props.inbox && ' · Inbox ' + props.inbox}</small>
+        {item.uncertain && <small>Needs your input</small>}</span>
       <strong>{money.format(item.amount)}<small>{incoming ? 'Received' : 'Sent'}</small></strong>
       <ChevronDown size={18} className={open ? 'expanded' : ''} />
     </button>
