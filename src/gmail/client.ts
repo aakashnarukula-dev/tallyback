@@ -1,5 +1,5 @@
 import { decodeHTML } from 'entities'
-import { classifyLocally, matchContacts, parseTransfer, type Transfer } from './analysis'
+import { classifyLocally, matchContacts, parseTransfer, parseTuition, type Transfer } from './analysis'
 import type { Person } from '../data'
 
 export const gmailClientId: string = import.meta.env.VITE_GMAIL_CLIENT_ID || ''
@@ -28,6 +28,10 @@ export function loadIdentity() {
 }
 
 export type Connection = { token: string; email: string; expires: number }
+export type AccountSettings = {
+  connections: Connection[]
+  onChange: (update: (current: Connection[]) => Connection[]) => void
+}
 export function authorize(signal: AbortSignal): Promise<Connection> {
   return new Promise<Token>((resolve, reject) => {
     const google = identity()
@@ -121,7 +125,7 @@ type Part = {
 }
 type Message = { id: string; internalDate: string; payload: Part; labelIds?: string[] }
 export type Suggestion = Omit<Transfer, 'context' | 'reference'> & {
-  key: string; id: string; bank: string; candidates: Person[]; uncertain: boolean
+  key: string; legacyKey?: string; id: string; bank: string; candidates: Person[]; uncertain: boolean
   attachment?: Part; ai: string
 }
 const header = (p: Part, name: string) => p.headers?.find(h => h.name.toLowerCase() === name)?.value || ''
@@ -135,7 +139,8 @@ export function extract(message: Message) {
   const { payload } = message
   if (!payload || message.labelIds?.some(x => ['TRASH','SPAM','SENT','DRAFT'].includes(x))) return
   const from = header(payload, 'from').toLowerCase().match(/@([a-z0-9.-]+)>?\s*$/)?.[1]
-  const bank = banks.find(domain => from === domain || from?.endsWith('.' + domain))
+  const tuition = from === 'indusappstore.com' && /(?:^|<)noreply@indusappstore\.com>?\s*$/i.test(header(payload, 'from'))
+  const bank = tuition ? from : banks.find(domain => from === domain || from?.endsWith('.' + domain))
   const results = header(payload, 'authentication-results').toLowerCase()
   if (!bank || !/^\s*mx\.google\.com;/.test(results) || !results.split(';').some(result =>
     /\bdmarc=pass\b/.test(result) && result.match(/header\.from=([\w.-]+)/)?.[1] === from)) return
@@ -143,15 +148,21 @@ export function extract(message: Message) {
   if (/^(?:re|fw|fwd):|otp|verification code|statement|offer|pending|failed|declined|refund|reversal|unsuccessful|request for|mandate|credit card/i.test(subject)) return
   const parts = flatten(payload)
   const bodies = ['text/plain','text/html'].map(type => parts.find(part => part.mimeType === type && !part.filename && part.body?.data))
+  const date = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Kolkata'}).format(Number(message.internalDate))
   let text = ''
   for (const body of bodies) {
     if (!body?.body?.data || body.body.data.length > 800000) continue
     text = new TextDecoder().decode(bytes(body.body.data))
     // Never render a mail DOM or load remote tracking images.
     if (body.mimeType === 'text/html') text = decodeHTML(text.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' '))
+    if (tuition) {
+      const transfer = parseTuition(text, subject, date)
+      if (transfer) return { bank, transfer, attachment: undefined }
+      continue
+    }
     if (!/view (?:this )?(?:message|email) in|html[- ]only|requires html/i.test(text)) break
   }
-  const date = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Kolkata'}).format(Number(message.internalDate))
+  if (tuition) return
   const transfer = parseTransfer(text, date)
   if (!transfer) return
   const images = parts.filter(part => /^image\/(png|jpeg|webp)$/.test(part.mimeType || '') &&
@@ -170,7 +181,7 @@ type Listing = { messages?: { id: string }[]; nextPageToken?: string }
 export async function scan(connection: Connection, uid: string, contacts: Person[], signal: AbortSignal,
   cache: Map<string, Suggestion | null>, onProgress?: (done: number, total: number) => void) {
   const q = 'newer_than:30d -in:sent -in:drafts {' + banks.map(b => 'from:' + b).join(' ') +
-    '} {credited debited received sent paid transferred deposited} -subject:OTP -subject:statement'
+    ' from:noreply@indusappstore.com} {credited debited received sent paid transferred deposited subject:"Home Tuition Fee"} -subject:OTP -subject:statement'
   const ids: string[] = []
   let page = ''
   do {
@@ -200,12 +211,17 @@ export async function scan(connection: Connection, uid: string, contacts: Person
         const matches = alert && matchContacts(alert.transfer, contacts)
         if (!alert || !matches) { cache.set(id, null); continue }
         const {context, reference, ...fields} = alert.transfer
-        const ai = await classifyLocally(context, signal)
+        const ai = fields.tuition ? 'unclear' : await classifyLocally(context, signal)
         if (ai === 'routine') { cache.set(id, null); continue }
         const identity = reference ? 'ref:' + reference : 'message:' + id
-        const key = await digest([uid, connection.email.toLowerCase(), identity].join('|'))
+        // Two mailboxes can receive the same alert. Preserve earlier decisions
+        // while keeping unrelated Gmail message IDs private to their mailbox.
+        const legacyKey = await digest([uid, connection.email.toLowerCase(), identity].join('|'))
+        const messageId = header(message.payload, 'message-id').trim()
+        const shared = reference ? identity : /^<[^<>\s]+@[^<>\s]+>$/.test(messageId) ? 'mid:' + messageId : ''
+        const key = shared ? await digest([uid, alert.bank, fields.direction, fields.amount, shared].join('|')) : legacyKey
         cache.set(id, { ...fields, ...matches, uncertain: matches.uncertain || ai === 'unclear',
-          ai, key, bank: alert.bank, id, attachment: alert.attachment })
+          ai, key, legacyKey, bank: alert.bank, id, attachment: alert.attachment })
       } catch (error) {
         if (signal.aborted || error instanceof Expired) throw error
         failed++

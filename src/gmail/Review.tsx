@@ -15,7 +15,7 @@ export type Ledger = {
   uid: string; owner: Person; entries: LedgerEntry[]; payments: RepaymentRequest[]
   onSave: (data: Import) => Promise<void>
 }
-type Props = Ledger & { item: Suggestion; connection: Connection }
+type Props = Ledger & { item: Suggestion; connection: Connection; inbox?: number }
 
 function Review({ item, owner, entries, payments, uid, onSave, connection }: Props) {
   const [phone, setPhone] = useState(item.uncertain ? '' : item.candidates[0].phone)
@@ -74,6 +74,7 @@ function Review({ item, owner, entries, payments, uid, onSave, connection }: Pro
   }}>
     <p>{item.uncertain ? 'Is this a personal transfer? Check the name and number.' :
       received ? 'Was this a repayment to you?' : 'What was this payment for?'}</p>
+    {item.tuition && <p>Home tuition transfer to a number ending in {item.tuition.suffix}. Confirm the full number before continuing. The {money.format(item.tuition.fee)} convenience fee is excluded.</p>}
     {item.bankLabel && <p>Bank label “{item.bankLabel}” may be shortened. Verify the person in Gmail before choosing a number.</p>}
     <small>{item.bank} • {item.date} • {item.method}</small>
     <a href={'https://mail.google.com/mail/?authuser=' + encodeURIComponent(connection.email) + '#all/' + encodeURIComponent(item.id)}
@@ -122,13 +123,14 @@ export function SuggestionRow(props: Props) {
   const [open, setOpen] = useState(false)
   const { item } = props
   const incoming = item.direction === 'credit'
-  const who = item.candidates.length > 1 ? 'Check contact' :
+  const label = item.candidates.length > 1 ? 'Check contact' :
     (item.uncertain ? 'Possibly ' : '') + item.candidates[0].name
+  const who = item.tuition ? label + ' · ' + item.tuition.suffix : label
   const Icon = incoming ? ArrowDownLeft : ArrowUpRight
   return <article className="mail-row">
     <button className="mail-line" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       <Icon size={20} /><span>{who}
-        <small>{item.uncertain ? 'Needs your input' : item.date}</small></span>
+        <small>{item.uncertain ? 'Needs your input' : item.date}{props.inbox && ' · Inbox ' + props.inbox}</small></span>
       <strong>{money.format(item.amount)}<small>{incoming ? 'Received' : 'Sent'}</small></strong>
       <ChevronDown size={18} className={open ? 'expanded' : ''} />
     </button>

@@ -6,7 +6,8 @@ export type Transfer = {
   direction: Direction
   amount: number
   date: string
-  method: 'UPI' | 'Bank transfer'
+  method: 'UPI' | 'Bank transfer' | 'Credit card'
+  tuition?: { suffix: string; fee: number }
   reference?: string
   bankLabel?: string
   excerpt: string
@@ -54,6 +55,31 @@ const amountPattern = /(?:₹|\bINR|\bRs\.?)\s*([\d,]+(?:\.\d+)?)(?![\d,]|\.\d)/
 const incoming = /\b(?:credited|received|deposited|sent you|paid you)\b/i
 const outgoing = /\b(?:debited|you paid|you sent|you (?:have )?transferred|paid to|sent to|transferred to)\b/i
 
+// Only accept a complete, reconciled Indus Appstore receipt. The card
+// charge includes a fee that the recipient didn't receive.
+export function parseTuition(body: string, subject: string, date: string): Transfer | null {
+  const text = body.replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '').replace(/\s+/g, ' ').trim()
+  if (unsafe.test(text) || /\brefund(?:ed)?\b/i.test(text)) return null
+  const recipient = text.match(/\bhome tuition fee for\s*:?\s*(?:\+?91[\s-]*)?[x*]{4,8}(\d{4})\b/i)
+  const reference = text.match(/\btxn\.?\s*id\s*:?\s*([a-z\d]{8,40})\b/i)?.[1]
+  if (!recipient || !reference || !/\d/.test(reference) ||
+      !/\btxn\.?\s*status\s*:?\s*successful\b/i.test(text) ||
+      !/\bdebited from\s*:?\s*credit card\b/i.test(text)) return null
+  function paise(source: string, label: RegExp) {
+    const rows = source.split(label)
+    if (rows.length !== 2) return NaN
+    const amount = rows[1].match(/^\s*:?\s*(?:₹|INR|Rs\.?)\s*(\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.(\d{1,2}))?(?![\d.,])/i)
+    return amount ? Number(amount[1].replaceAll(',', '')) * 100 + Number((amount[2] ?? '').padEnd(2,'0')) : NaN
+  }
+  const total = paise(subject, /^home tuition fee of/i)
+  const amount = paise(text, /\btransfer amount\b/i)
+  const fee = paise(text, /\bconvenience fee(?: inclusive of gst)?(?:\s*\[c\])?/i)
+  if (!/is successful\s*$/i.test(subject) || !(amount > 0 && total <= 10000000000) || amount + fee !== total) return null
+  return { direction: 'debit', method: 'Credit card', date, amount: amount / 100, context: '',
+    reference: reference.toUpperCase(), tuition: {suffix: recipient[1], fee: fee / 100},
+    excerpt: 'Transfer amount ₹' + (amount / 100).toFixed(2) + ' … Successful' }
+}
+
 export function parseTransfer(body: string, date: string): Transfer | null {
   // Stop before support copy ("If this transaction failed...") or marketing.
   const text = body.replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '').replace(/\s+/g, ' ')
@@ -92,6 +118,11 @@ export function parseTransfer(body: string, date: string): Transfer | null {
 
 const canonical = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim()
 export function matchContacts(transfer: Transfer, people: Person[]) {
+  if (transfer.tuition) {
+    const { suffix } = transfer.tuition
+    const candidates = people.filter(person => normalizePhone(person.phone)?.endsWith(suffix))
+    return candidates.length ? { candidates, uncertain: true } : null
+  }
   // Ignore greetings, signatures and handles. A match must be in the transfer
   // details. A partial or shared name always needs explicit selection.
   const upi = transfer.bankLabel

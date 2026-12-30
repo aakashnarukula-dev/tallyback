@@ -105,7 +105,8 @@ Production URLs:
 ## Optional Gmail suggestions
 
 Each signed-in user can choose Connect Gmail or Manage Gmail from the profile
-picture menu on any main page. Payment suggestions stay on Dues. The
+picture menu on any main page. Use Add second Gmail account for a second
+mailbox. Both feed one private review list on Dues. The
 browser requests only gmail.readonly via Google Identity Services. Firebase
 phone identity remains authoritative. Never substitute a shared mailbox,
 service account, client secret, admin token or Google sign-in provider.
@@ -125,9 +126,9 @@ service account, client secret, admin token or Google sign-in provider.
    See https://developers.google.com/workspace/gmail/api/auth/scopes and
    https://developers.google.com/workspace/workspace-api-user-data-developer-policy.
 
-The visible tab checks up to 300 recent matching messages every five minutes,
-using one in-memory access token. Reload, logout or expiry requires connecting
-again. Disconnect revokes Google access. There is no background worker or
+The visible tab checks up to 300 recent matching messages per inbox every
+five minutes, using separate in-memory access tokens. Reload or logout clears
+both. Each grant expires and can be disconnected independently. There is no background worker or
 refresh token. ChatGPT and paid AI APIs are not used. The local classifier
 uses fixed synthetic examples. A browser with an installed Prompt API model
 can additionally filter likely purchases. Never rely on an alert as bank
@@ -139,10 +140,17 @@ receipt image is re-encoded to remove metadata. A redacted excerpt is labelled
 as such. Incoming money can reduce an existing receivable, never create debt
 on another user's behalf. A borrower must still receive lender approval.
 Unmatched credits stay private. Owner-only users/{uid}/mailDecisions stores
-only a timestamp and outcome under a digest scoped to UID, mailbox and UTR
-(or message ID). Skips can be restored. Accepted decisions are create-only
+only a timestamp and outcome under a digest scoped to UID, sender domain,
+direction, amount and transaction reference (or RFC Message-ID). When neither
+identifier exists, Gmail message IDs are scoped to the mailbox. Earlier
+mailbox-specific decisions are still checked for each connected account. Skips can be restored. Accepted decisions are create-only
 and written atomically with the normal ledger action. Separate alerts without
 a common reference can still require manual duplicate review.
+
+Authenticated Indus Appstore home tuition receipts require an explicit
+recipient choice even when only one contact has the matching mobile suffix.
+Check the transfer plus convenience fee against the subject total in paise.
+Only the transfer amount is proposed. No card digits are used for matching.
 
 Run npm test and npm run test:firestore-rules. The Gmail fixtures use fake
 messages, OAuth and local model responses. For live checks, use a consenting

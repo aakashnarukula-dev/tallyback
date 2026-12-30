@@ -31,7 +31,7 @@ vi.mock('../src/gmail/decisions', () => ({
 
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
-it('requires explicit Gmail access, checks the selected account and forgets it on disconnect', async () => {
+it('connects two inboxes through the profile and forgets only the selected account on disconnect', async () => {
   // jsdom has the dialog element but no modal methods.
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
   HTMLDialogElement.prototype.close = function () { this.open = false }
@@ -44,16 +44,17 @@ it('requires explicit Gmail access, checks the selected account and forgets it o
   const initTokenClient = vi.fn(options => ({
     requestAccessToken(params: unknown) {
       request(params)
-      options.callback({access_token:'fixture-only',expires_in:3600,scope})
+      options.callback({access_token:request.mock.calls.length < 3 ? 'fixture-only' : 'second-token',expires_in:3600,scope})
     },
   }))
   vi.stubGlobal('google',{accounts:{oauth2:{initTokenClient,revoke}}})
-  const fetch = vi.fn(async (url: string) => {
-    if (url.includes('/profile?')) return Response.json({emailAddress:'fixture@example.com'})
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    const second = new Headers(init.headers).get('Authorization') === 'Bearer second-token'
+    if (url.includes('/profile?')) return Response.json({emailAddress:second ? 'second@example.com' : 'fixture@example.com'})
     if (url.includes('/messages?')) return Response.json({messages:[{id:'demo'}]})
     return Response.json({
       id:'demo',internalDate:String(Date.now()),payload:{
-        mimeType:'text/plain',body:{data:btoa('INR 550 credited from Neha via UPI')},
+        mimeType:'text/plain',body:{data:btoa(second ? 'INR 750 sent to Neha via UPI' : 'INR 550 credited from Neha via UPI')},
         headers:[{name:'From', value:'alerts@icicibank.com'}, {name:'Authentication-Results',value:'mx.google.com; dmarc=pass header.from=icicibank.com'}],
       },
     })
@@ -83,10 +84,33 @@ it('requires explicit Gmail access, checks the selected account and forgets it o
   await user.click(screen.getByText('Manage Gmail'))
   expect(await screen.findByText('fixture@example.com')).toBeTruthy()
   expect(request).toHaveBeenCalledOnce()
-  await user.click(screen.getByText('Disconnect Gmail'))
+  await user.click(screen.getByText('Add second Gmail account'))
+  expect(await screen.findByText(/already connected/)).toBeTruthy()
+  await user.click(screen.getByText('Add second Gmail account'))
+  expect(await screen.findByText('second@example.com')).toBeTruthy()
+  expect(screen.queryByText('Add second Gmail account')).toBeNull()
+  expect(request).toHaveBeenCalledTimes(3)
+  await user.click(screen.getByRole('button',{name:'Close Gmail settings'}))
+  await user.click(screen.getByRole('button',{name:'Dues'}))
+  expect(await within(inbox).findByText('Sent')).toBeTruthy()
+  expect(within(inbox).getByText('Received')).toBeTruthy()
+  expect(within(inbox).getByText(/· Inbox 2/)).toBeTruthy()
+  vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue({fillText:vi.fn(),fillRect:vi.fn()} as never)
+  vi.spyOn(HTMLCanvasElement.prototype,'toDataURL').mockReturnValue('data:image/png;base64,YQ==')
+  await user.click(within(inbox).getByText('Sent'))
+  expect(within(inbox).getByRole('link',{name:'Check original in Gmail'}).getAttribute('href')).toContain('authuser=second%40example.com')
+  expect(fetch.mock.calls.filter(([url]) => url.includes('/messages/demo?'))).toHaveLength(2)
+  await user.click(profile)
+  await user.click(screen.getByText('Manage Gmail'))
+  await user.click(await screen.findByRole('button',{name:'Disconnect Gmail fixture@example.com'}))
+  await waitFor(()=>expect(within(inbox).queryByText('Received')).toBeNull())
+  expect(within(inbox).getByText('Sent')).toBeTruthy()
+  expect(revoke).toHaveBeenCalledWith('fixture-only',expect.any(Function))
+  await user.click(screen.getByRole('button',{name:'Disconnect Gmail second@example.com'}))
   await waitFor(()=>expect(screen.queryByText('Gmail suggestions')).toBeNull())
   expect(screen.queryByText('fixture@example.com')).toBeNull()
-  expect(revoke).toHaveBeenCalledOnce()
+  expect(revoke).toHaveBeenCalledTimes(2)
+  expect(revoke).toHaveBeenCalledWith('second-token',expect.any(Function))
   expect(localStorage.length).toBe(0)
   expect(sessionStorage.length).toBe(0)
 })

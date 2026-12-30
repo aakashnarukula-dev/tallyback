@@ -83,6 +83,20 @@ describe('Read-only inbox', () => {
     expect(other.items[0].key).not.toEqual(result.items[0].key)
     for (const [url] of mock.mock.calls) expect(url.startsWith('https://gmail.googleapis.com/gmail/v1/users/me/')).toBe(true)
   })
+  it('deduplicates shared references across inboxes while retaining older decision keys', async () => {
+    let body = text
+    vi.stubGlobal('fetch', async (url:string) => Response.json(url.includes('messages?') ? {messages:[{id:'a'}]} : message(body)))
+    const read = async (email:string) => (await scan({...connection,email}, 'u', [friend],
+      new AbortController().signal, new Map())).items[0]
+    const first = await read('first@example.com')
+    const other = await read('other@example.com')
+    expect(first.key).toEqual(other.key)
+    expect(first.legacyKey).not.toEqual(other.legacyKey)
+    body = text.replace('123456789012','987654321098')
+    expect((await read('other@example.com')).key).not.toEqual(first.key)
+    body = text.replace('UTR: 123456789012.', '')
+    expect((await read('first@example.com')).key).not.toEqual((await read('other@example.com')).key)
+  })
   it('handles expired and missing access without connecting', async () => {
     vi.stubGlobal('fetch',async()=>new Response('',{status:401}))
     await expect(scan(connection,'u',[friend],new AbortController().signal,new Map())).rejects.toBeInstanceOf(Expired)
@@ -184,5 +198,49 @@ describe('Gmail rate limits and incomplete scans', () => {
     await expect(pending).rejects.toMatchObject({name:'AbortError'})
     await vi.advanceTimersByTimeAsync(10000)
     expect(mock).toHaveBeenCalledOnce()
+  })
+})
+
+describe('Home tuition receipts', () => {
+  const subject = 'Home Tuition Fee of ₹ 1015.8 is successful'
+  const body = 'Home Tuition Fee For 91XXXX0002 ₹1015.8 Txn. ID : NB1234567890 ' +
+    'Txn. Status : Successful Debited From Credit Card XXXXXXXXXXXX9999 ₹1015.8 ' +
+    'Transfer Amount ₹1000 Convenience Fee Inclusive Of GST [c] ₹15.8 Category Home Tuition Fee'
+  const receipt = (content = body, title = subject) => ({
+    id: 'receipt', internalDate: '1737311400000',
+    payload: { mimeType: 'text/html', headers: [
+      {name: 'Subject', value: title},
+      {name: 'From', value: 'Indus Appstore <noreply@indusappstore.com>'},
+      {name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=indusappstore.com'},
+    ], body: {data: btoa('<table><tr><td>' + content.replaceAll('₹','&#8377;') + '</td></tr></table>')} },
+  })
+  it('uses the transfer only and requires explicit selection even for one matching suffix', async () => {
+    const parsed = extract(receipt())!.transfer
+    expect(parsed).toMatchObject({direction:'debit', amount:1000, method:'Credit card', tuition:{fee:15.8,suffix:'0002'}})
+    expect(parsed.excerpt).not.toMatch(/9999|0002|NB123|15\.8/)
+    expect(matchContacts(parsed, [second])).toBeNull()
+    expect(matchContacts(parsed, [friend, {...second,phone:'+919123450002'}])?.candidates).toHaveLength(2)
+    const mock = vi.fn(async (url:string) => Response.json(url.includes('messages?') ? {messages:[{id:'receipt'}]} : receipt()))
+    vi.stubGlobal('fetch',mock)
+    const result = await scan(connection,'u',[friend,second],new AbortController().signal,new Map())
+    expect(new URL(mock.mock.calls[0][0]).searchParams.get('q')).toContain('from:noreply@indusappstore.com')
+    expect(result.items[0]).toMatchObject({uncertain:true,candidates:[friend]})
+    vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue({fillText:vi.fn(),fillRect:vi.fn()} as never)
+    vi.spyOn(HTMLCanvasElement.prototype,'toDataURL').mockReturnValue('data:image/png;base64,YQ==')
+    const onSave = vi.fn()
+    render(<SuggestionRow item={result.items[0]} connection={connection} uid="test" owner={me} entries={[]} onSave={onSave} payments={[]} />)
+    await userEvent.click(screen.getByText('Possibly Neha · 0002'))
+    expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('')
+    expect(screen.getByText(/convenience fee is excluded/)).toBeTruthy()
+    expect(onSave).not.toHaveBeenCalled()
+  })
+  it('rejects routine receipts, spoofed senders, failed and inconsistent transfers', () => {
+    expect(extract(receipt(body.replace('Successful','Failed')))).toBeUndefined()
+    expect(extract(receipt(body.replace('₹1000','₹900')))).toBeUndefined()
+    expect(extract(receipt(body, 'Recharge of ₹1015.8 is successful'))).toBeUndefined()
+    expect(extract(receipt(body + ' Transfer Amount ₹1000'))).toBeUndefined()
+    const spoof = receipt()
+    spoof.payload.headers[2].value = 'mx.google.com; dmarc=fail header.from=indusappstore.com'
+    expect(extract(spoof)).toBeUndefined()
   })
 })

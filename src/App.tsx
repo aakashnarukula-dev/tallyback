@@ -1,4 +1,4 @@
-import type { Connection as GmailConnection } from './gmail/client'
+import type { Connection as GmailConnection, AccountSettings } from './gmail/client'
 import type { Import as GmailImport } from './gmail/Review'
 import Privacy from './gmail/Privacy'
 import { type CSSProperties, ChangeEvent, FormEvent, lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -3560,9 +3560,7 @@ function PersonDrawer({
 const GmailPanel = lazy(() => import('./gmail/GmailPanel'))
 const GmailSettings = lazy(async () => ({ default: (await import('./gmail/GmailPanel')).GmailSettings }))
 
-function GmailDialog({ connection, onChange, onClose }: {
-  connection?: GmailConnection
-  onChange: (next?: GmailConnection) => void
+function GmailDialog({ connections, onChange, onClose }: AccountSettings & {
   onClose: () => void
 }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -3585,7 +3583,7 @@ function GmailDialog({ connection, onChange, onClose }: {
       <button className="icon-button" type="button" onClick={onClose} aria-label="Close Gmail settings"><X size={20} /></button>
     </div>
     <Suspense fallback={<p role="status">Opening Gmail settings…</p>}>
-      <GmailSettings connection={connection} onChange={onChange} />
+      <GmailSettings connections={connections} onChange={onChange} />
     </Suspense>
   </dialog>
 }
@@ -3647,9 +3645,9 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
   const [toast, setToast] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
   const [gmailOpen, setGmailOpen] = useState(false)
-  const [gmailConnection, setGmailConnection] = useState<GmailConnection>()
-  const endGmail = useCallback((message: string) => {
-    setGmailConnection(undefined)
+  const [gmailConnections, setGmailConnections] = useState<GmailConnection[]>([])
+  const endGmail = useCallback((message: string, expired?: GmailConnection) => {
+    setGmailConnections(current => expired ? current.filter(account => account !== expired) : [])
     setToast(message)
   }, [])
   const [signingOutAll, setSigningOutAll] = useState(false)
@@ -4550,7 +4548,7 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
                     setGmailOpen(true)
                   }}>
                     <Mail size={16} aria-hidden="true" />
-                    {gmailConnection ? 'Manage Gmail' : 'Connect Gmail'}
+                    {gmailConnections.length ? 'Manage Gmail' : 'Connect Gmail'}
                   </button>
                   <button onClick={logout} disabled={signingOutAll}><LogOut size={16} /> Sign out</button>
                   <button onClick={logoutAllDevices} disabled={signingOutAll}>
@@ -4578,9 +4576,9 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
                     <strong>{ledgerLoading ? <SkeletonBar width={110} height={29} /> : ledgerError ? 'Unavailable' : money.format(ledgerTotals.payable)}</strong>
                   </div>
                 </div>
-                {gmailConnection && !ledgerLoading && !ledgerError && !requiresProfileName && (
+                {gmailConnections.length > 0 && !ledgerLoading && !ledgerError && !requiresProfileName && (
                   <Suspense fallback={null}>
-                    <GmailPanel connection={gmailConnection} end={endGmail} uid={uid} owner={currentUser} entries={entries} contacts={contacts}
+                    <GmailPanel connections={gmailConnections} end={endGmail} uid={uid} owner={currentUser} entries={entries} contacts={contacts}
                       payments={repaymentRequests} onSave={saveMailPayment} />
                   </Suspense>
                 )}
@@ -4864,7 +4862,7 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
         onClose={() => setBulkPaymentOpen(false)}
         onSave={saveBulkLenderPayment}
       /> : null}
-      {gmailOpen && <GmailDialog connection={gmailConnection} onChange={setGmailConnection} onClose={() => {
+      {gmailOpen && <GmailDialog connections={gmailConnections} onChange={setGmailConnections} onClose={() => {
         setGmailOpen(false)
         requestAnimationFrame(() => profileMenuRef.current?.querySelector('button')?.focus())
       }} />}

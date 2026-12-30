@@ -517,6 +517,8 @@ textarea { vertical-align: top; resize: vertical; }
 .mail-dialog::backdrop { background: var(--scrim); }
 .mail-settings { display: grid; gap: 16px; font-size: 15px; overflow-wrap: anywhere; }
 .mail-account { display: flex; gap: 12px; align-items: center; padding: 14px; border-radius: var(--radius-control); background: var(--surface-low); }
+.mail-account > div { min-width: 0; flex: 1; }
+.mail-account > svg { flex-shrink: 0; }
 .mail-account small { display: block; }
 .mail-heading { display: flex; align-items: center; padding-right: 8px; }
 .mail-heading .mail-toggle { min-width: 0; }
@@ -542,6 +544,8 @@ textarea { vertical-align: top; resize: vertical; }
 .mail-image { max-width: min(100%, 480px); max-height: 480px; object-fit: contain; border-radius: var(--radius-control); }
 .mail-warning, .mail-panel [role=alert] { color: var(--error); }
 @media (max-width: 480px) {
+  .mail-account { flex-wrap: wrap; }
+  .mail-account button { width: 100%; }
   .mail-line { gap: 8px; padding-inline: 12px; }
   .mail-body, .mail-review { padding-inline: 12px; }
   .mail-review button { width: 100%; }
