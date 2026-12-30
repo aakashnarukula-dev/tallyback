@@ -103,7 +103,9 @@ async function run(owner, body) {
   throw new MailError(400,'invalid_action')
 }
 
-export const gmailSync = onRequest({...options, cors:origin, invoker:'public'},async (req,res) => {
+// No allUsers IAM binding. This HTTP service accepts browser traffic via
+// Cloud Run's invoker setting and authenticates every action with Firebase.
+export const gmailSync = onRequest({...options, cors:origin, invoker:'private'},async (req,res) => {
   res.set('Cache-Control','private, no-store')
   if (req.method !== 'POST' || req.get('origin') !== origin || req.get('x-requested-with') !== 'XMLHttpRequest' ||
       !req.is('application/json')) return res.status(403).json({error:'invalid_request'})

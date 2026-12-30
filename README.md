@@ -157,6 +157,12 @@ applicable Google verification before broad distribution.
   shared source is outside the uploaded directory.
   The Firebase CLI deploys this codebase separately
   from Hosting. Deploy it again when shared scanning logic changes.
+- The project uses domain-restricted sharing. Leave the invoker IAM binding
+  private. For the browser endpoint only, use
+  `gcloud run services update gmailsync --project tally-back --region asia-south1 --no-invoker-iam-check`.
+  Verify that an unsigned list request from the allowed origin reaches
+  Firebase authentication and returns 401. Keep the invoker check enabled
+  on `gmailschedule` with only the runtime identity as invoker.
 - Configure the public client ID in the GitHub Actions variable
   `VITE_GMAIL_OFFLINE_CLIENT_ID` and run Check and deploy. Without it the
   frontend keeps its original tab-only behavior. Never expose a client
