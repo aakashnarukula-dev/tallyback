@@ -1104,20 +1104,34 @@ try {
   await assertFails(getDoc(doc(lenderDatabase, 'authSessions', revocationUid)))
   await assertFails(getDocs(collection(oldSession.firestore(), 'authSessions')))
   await assertSucceeds(getDoc(doc(oldSession.firestore(), 'ledgerEntries', dueId)))
-  const watchRevocation = (context) => new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { stop(); reject(new Error('Live sign-out signal timed out')) }, 5000)
-    const stop = onSnapshot(sessionDoc(context), (snapshot) => {
-      if (snapshot.data()?.revokedBefore !== 101) return
-      clearTimeout(timer)
-      stop()
-      resolve()
-    }, reject)
-  })
-  const liveSignals = [watchRevocation(oldSession), watchRevocation(sameSecondSession)]
-  await testEnvironment.withSecurityRulesDisabled(async (context) => {
-    await setDoc(sessionDoc(context), { revokedBefore: 101 })
-  })
-  await Promise.all(liveSignals)
+  // Wait for both server subscriptions before writing the cutoff. A cached
+  // snapshot or an initial read after revocation does not prove live delivery.
+  const watchRevocation = (context) => {
+    const ready = Promise.withResolvers()
+    const delivered = Promise.withResolvers()
+    const stop = onSnapshot(sessionDoc(context), { includeMetadataChanges: true }, (snapshot) => {
+      if (snapshot.metadata.fromCache) return
+      if (!snapshot.exists()) ready.resolve()
+      if (snapshot.data()?.revokedBefore === 101) delivered.resolve()
+    }, (err) => { ready.reject(err); delivered.reject(err) })
+    return { ready: ready.promise, delivered: delivered.promise, stop }
+  }
+  const watches = [oldSession, sameSecondSession].map(watchRevocation)
+  const timeout = AbortSignal.timeout(20000)
+  try {
+    await Promise.race([
+      Promise.all([
+        ...watches.map(watch => watch.delivered),
+        Promise.all(watches.map(watch => watch.ready)).then(() =>
+          testEnvironment.withSecurityRulesDisabled(async (context) => {
+            await setDoc(sessionDoc(context), { revokedBefore: 101 })
+          })),
+      ]),
+      new Promise((_, reject) => timeout.addEventListener('abort', () => reject(new Error('Live sign-out signal timed out')))),
+    ])
+  } finally {
+    watches.forEach(watch => watch.stop())
+  }
   for (const revoked of [oldSession, sameSecondSession]) {
     await assertFails(getDoc(doc(revoked.firestore(), 'ledgerEntries', dueId)))
     await assertFails(getDoc(doc(revoked.firestore(), 'users', revocationUid)))
