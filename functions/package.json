@@ -4,6 +4,7 @@
   "main": "lib/index.cjs",
   "engines": { "node": "22" },
   "scripts": {
+    "gcp-build": "",
     "build": "esbuild index.js --bundle --platform=node --target=node22 --external:firebase-admin/* --external:firebase-functions/* --define:import.meta.env.VITE_GMAIL_CLIENT_ID=undefined --outfile=lib/index.cjs"
   },
   "dependencies": {

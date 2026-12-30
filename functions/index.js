@@ -14,7 +14,10 @@ initializeApp()
 const db = getFirestore()
 const auth = getAuth()
 const keys = defineSecret('TALLYBACK_GMAIL')
-const options = { region:'asia-south1', secrets:[keys], timeoutSeconds:480, maxInstances:5 }
+const options = {
+  region:'asia-south1', secrets:[keys], timeoutSeconds:480, maxInstances:5,
+  serviceAccount:'gmail-runtime@tally-back.iam.gserviceaccount.com',
+}
 const origin = 'https://tally-back.web.app'
 const config = () => JSON.parse(keys.value())
 const inboxes = uid => db.collection('gmailPrivate').doc(uid).collection('gmailInboxes')

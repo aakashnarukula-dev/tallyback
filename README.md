@@ -147,9 +147,15 @@ applicable Google verification before broad distribution.
   32-byte base64 encryption key) via `firebase functions:secrets:set
   TALLYBACK_GMAIL --data-file -`. Keep the key stable across client secret
   changes. Replacing it requires migrating encrypted records first.
+- Use a dedicated `gmail-runtime` service account with Cloud Datastore User,
+  Firebase Authentication Viewer and Secret Manager Secret Accessor on
+  `TALLYBACK_GMAIL` only. Give the build account Cloud Run Builder and
+  keep it out of the secret's access policy.
 - Run `npm ci`, `npm ci --prefix functions`, then `firebase deploy --project
   tally-back --only firestore:indexes,functions:gmail`. The functions build
-  bundles the shared parser. The Firebase CLI deploys this codebase separately
+  bundles the shared parser locally. Keep `gcp-build` empty because the
+  shared source is outside the uploaded directory.
+  The Firebase CLI deploys this codebase separately
   from Hosting. Deploy it again when shared scanning logic changes.
 - Configure the public client ID in the GitHub Actions variable
   `VITE_GMAIL_OFFLINE_CLIENT_ID` and run Check and deploy. Without it the
