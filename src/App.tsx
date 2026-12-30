@@ -1,6 +1,7 @@
+import type { Connection as GmailConnection } from './gmail/client'
 import type { Import as GmailImport } from './gmail/Review'
 import Privacy from './gmail/Privacy'
-import { type CSSProperties, ChangeEvent, FormEvent, lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, ChangeEvent, FormEvent, lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ConfirmationResult,
@@ -31,6 +32,7 @@ import {
   Landmark,
   LoaderCircle,
   LogOut,
+  Mail,
   Pencil,
   Plus,
   ReceiptText,
@@ -3556,6 +3558,37 @@ function PersonDrawer({
 }
 
 const GmailPanel = lazy(() => import('./gmail/GmailPanel'))
+const GmailSettings = lazy(async () => ({ default: (await import('./gmail/GmailPanel')).GmailSettings }))
+
+function GmailDialog({ connection, onChange, onClose }: {
+  connection?: GmailConnection
+  onChange: (next?: GmailConnection) => void
+  onClose: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useBrowserBackDismiss(onClose)
+  useEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+
+  return <dialog className="modal-card mail-dialog" ref={ref} aria-labelledby="mail-title"
+    onCancel={onClose} onClick={event => {
+      if (event.target !== event.currentTarget) return
+      const bounds = event.currentTarget.getBoundingClientRect()
+      if (event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom) onClose()
+    }}>
+    <div className="modal-header">
+      <h2 id="mail-title">Gmail connection</h2>
+      <button className="icon-button" type="button" onClick={onClose} aria-label="Close Gmail settings"><X size={20} /></button>
+    </div>
+    <Suspense fallback={<p role="status">Opening Gmail settings…</p>}>
+      <GmailSettings connection={connection} onChange={onChange} />
+    </Suspense>
+  </dialog>
+}
 
 function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
   const [currentUser, setCurrentUser] = useState(profile)
@@ -3613,6 +3646,12 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
   const [selectedPhone, setSelectedPhone] = useState<string | null>(null)
   const [toast, setToast] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
+  const [gmailOpen, setGmailOpen] = useState(false)
+  const [gmailConnection, setGmailConnection] = useState<GmailConnection>()
+  const endGmail = useCallback((message: string) => {
+    setGmailConnection(undefined)
+    setToast(message)
+  }, [])
   const [signingOutAll, setSigningOutAll] = useState(false)
   const profileMenuRef = useRef<HTMLDivElement>(null)
   const ledgerGridRef = useRef<HTMLDivElement>(null)
@@ -4506,6 +4545,13 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
                     <Smartphone size={16} />
                     <span className="profile-upi-label">{myUpiId ? <>UPI ID <small>{myUpiId}</small></> : 'Add UPI ID'}</span>
                   </button>
+                  <button type="button" aria-haspopup="dialog" onClick={() => {
+                    setProfileOpen(false)
+                    setGmailOpen(true)
+                  }}>
+                    <Mail size={16} aria-hidden="true" />
+                    {gmailConnection ? 'Manage Gmail' : 'Connect Gmail'}
+                  </button>
                   <button onClick={logout} disabled={signingOutAll}><LogOut size={16} /> Sign out</button>
                   <button onClick={logoutAllDevices} disabled={signingOutAll}>
                     {signingOutAll ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}
@@ -4532,9 +4578,9 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
                     <strong>{ledgerLoading ? <SkeletonBar width={110} height={29} /> : ledgerError ? 'Unavailable' : money.format(ledgerTotals.payable)}</strong>
                   </div>
                 </div>
-                {!ledgerLoading && !ledgerError && !requiresProfileName && (
+                {gmailConnection && !ledgerLoading && !ledgerError && !requiresProfileName && (
                   <Suspense fallback={null}>
-                    <GmailPanel uid={uid} owner={currentUser} entries={entries} contacts={contacts}
+                    <GmailPanel connection={gmailConnection} end={endGmail} uid={uid} owner={currentUser} entries={entries} contacts={contacts}
                       payments={repaymentRequests} onSave={saveMailPayment} />
                   </Suspense>
                 )}
@@ -4818,6 +4864,10 @@ function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
         onClose={() => setBulkPaymentOpen(false)}
         onSave={saveBulkLenderPayment}
       /> : null}
+      {gmailOpen && <GmailDialog connection={gmailConnection} onChange={setGmailConnection} onClose={() => {
+        setGmailOpen(false)
+        requestAnimationFrame(() => profileMenuRef.current?.querySelector('button')?.focus())
+      }} />}
       {upiIdModalOpen && myUpiId !== undefined ? <UpiIdModal
         currentUpiId={myUpiId}
         onClose={() => setUpiIdModalOpen(false)}

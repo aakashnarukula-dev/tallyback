@@ -104,7 +104,8 @@ Production URLs:
 
 ## Optional Gmail suggestions
 
-Each signed-in user can connect their own Google account from Dues. The
+Each signed-in user can choose Connect Gmail or Manage Gmail from the profile
+picture menu on any main page. Payment suggestions stay on Dues. The
 browser requests only gmail.readonly via Google Identity Services. Firebase
 phone identity remains authoritative. Never substitute a shared mailbox,
 service account, client secret, admin token or Google sign-in provider.

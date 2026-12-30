@@ -10,9 +10,10 @@ type Props = Ledger & { contacts: Person[] }
 type Results = Awaited<ReturnType<typeof scan>>
 const manage = 'https://myaccount.google.com/connections'
 
-function Inbox({ ledger, connection, end }: {
-  ledger: Props; connection: Connection; end: (message: string) => void
+export default function GmailPanel({ connection, end, ...ledger }: Props & {
+  connection: Connection; end: (message: string) => void
 }) {
+  const [open, setOpen] = useState(true)
   const [results, setResults] = useState<Results>()
   const [progress, setProgress] = useState('')
   const [busy, setBusy] = useState(false)
@@ -78,96 +79,105 @@ function Inbox({ ledger, connection, end }: {
   const clearMatches = items.filter(item => !item.uncertain)
   const total = (direction: Suggestion['direction']) => money.format(clearMatches.reduce((sum, item) =>
     item.direction === direction ? sum + item.amount : sum, 0))
-  return <>
-    <div className="mail-line">
-      <span>{connection.email}<small>Checks every five minutes while this tab is active.</small></span>
+  return <section className="mail-panel" aria-label="Gmail suggestions">
+    <div className="mail-heading">
+      <button className="mail-line mail-toggle" type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <Mail size={21} /><span>Gmail suggestions</span>
+        {!open && items.length > 0 && <small>{items.length} to review</small>}
+        <ChevronDown className={open ? 'expanded' : ''} size={18} />
+      </button>
       <button type="button" className="icon-button" aria-label="Refresh Gmail" title="Refresh Gmail" disabled={busy} onClick={() => setRefresh(n => n + 1)}>
         {busy ? <LoaderCircle className="spin" size={18} /> : <RefreshCw size={18} />}
       </button>
-      <button className="secondary-button" type="button" onClick={async () => {
-        end('Disconnected from this tab.')
-        if (!await revoke(connection)) end('Disconnected from this tab. Remove remaining access in your Google Account.')
-      }}>Disconnect</button>
     </div>
-    {error && <p role="alert">{error}</p>}
-    <div role="status">
-      {busy ? 'Checking recent bank alerts… ' + progress : !error && results && decisions && <>
-        {items.length ? <strong>{items.length} to review{clearMatches.length > 0 && <> • {total('credit')} received • {total('debit')} sent</>}
-          {clearMatches.length !== items.length && <small>Uncertain matches are excluded from totals.</small>}</strong> :
-          results.failed || results.truncated ? 'Scan incomplete. Some payments may be missing.' :
-          'No new personal transfers matched your contacts.'}
-        <small>{results.count} emails checked{results.truncated ? ' (latest 300 only)' : ''}.
-          {results.failed ? ' Could not read ' + results.failed + '. Refresh to retry.' : ''}
-          {' '}These suggestions are private and excluded from balances.</small>
-      </>}
+    <div hidden={!open}>
+      <div className="mail-body">
+        {error && <p role="alert">{error}</p>}
+        <div role="status">
+          {busy ? 'Checking recent bank alerts… ' + progress : !error && results && decisions && <>
+            {items.length ? <strong>{items.length} to review{clearMatches.length > 0 && <> • {total('credit')} received • {total('debit')} sent</>}
+              {clearMatches.length !== items.length && <small>Uncertain matches are excluded from totals.</small>}</strong> :
+              results.failed || results.truncated ? 'Scan incomplete. Some payments may be missing.' :
+              'No new personal transfers matched your contacts.'}
+            <small>{results.count} emails checked{results.truncated ? ' (latest 300 only)' : ''}.
+              {results.failed ? ' Could not read ' + results.failed + '. Refresh to retry.' : ''}
+              {' '}These suggestions are private and excluded from balances.</small>
+          </>}
+        </div>
+        {items.map(item => <SuggestionRow key={item.key} {...ledger} item={item} connection={connection} />)}
+        {skipped.length > 0 && <details>
+          <summary>Skipped payments ({skipped.length})</summary>
+          {skipped.map(item => <div className="mail-line" key={item.key}>
+            <span>{item.candidates[0].name} • {money.format(item.amount)}<small>{item.date}</small></span>
+            <button type="button" className="secondary-button" onClick={() => restore(uid,item.key).catch(() => setError('Could not restore this payment.'))}>Restore</button>
+          </div>)}
+        </details>}
+      </div>
     </div>
-    {items.map(item => <SuggestionRow key={item.key} {...ledger} item={item} connection={connection} />)}
-    {skipped.length > 0 && <details>
-      <summary>Skipped payments ({skipped.length})</summary>
-      {skipped.map(item => <div className="mail-line" key={item.key}>
-        <span>{item.candidates[0].name} • {money.format(item.amount)}<small>{item.date}</small></span>
-        <button type="button" className="secondary-button" onClick={() => restore(uid,item.key).catch(() => setError('Could not restore this payment.'))}>Restore</button>
-      </div>)}
-    </details>}
-  </>
+  </section>
 }
 
-export default function GmailPanel(props: Props) {
-  const [open, setOpen] = useState(false)
+export function GmailSettings({ connection, onChange }: {
+  connection?: Connection; onChange: (connection?: Connection) => void
+}) {
   const [ready, setReady] = useState(false)
-  const [connection, setConnection] = useState<Connection>()
-  const [busy, setBusy] = useState(false)
+  const [action, setAction] = useState<'connect' | 'disconnect' | null>(null)
   const [notice, setNotice] = useState('')
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => pending.current?.abort(), [])
-  const [end] = useState(() => (message: string) => {
-    setConnection(undefined)
-    setNotice(message)
-  })
-  function toggle() {
-    setOpen(!open)
-    if (!open && !ready && gmailClientId) {
-      setNotice('')
-      loadIdentity().then(() => setReady(true)).catch(() => setNotice('Could not load Google. Close and reopen this panel to retry.'))
-    }
-  }
+  useEffect(() => {
+    if (!gmailClientId || connection) return
+    let active = true
+    loadIdentity().then(() => {
+      if (active) setReady(true)
+    }).catch(() => {
+      if (active) setNotice('Could not load Google. Close and reopen these settings to retry.')
+    })
+    return () => { active = false }
+  }, [connection])
 
   async function connect() {
     pending.current?.abort()
     const controller = new AbortController()
     pending.current = controller
-    setBusy(true)
+    setAction('connect')
     setNotice('')
     try {
       const next = await authorize(controller.signal)
-      if (!controller.signal.aborted) setConnection(next)
+      if (!controller.signal.aborted) onChange(next)
     } catch (err) {
       if (!controller.signal.aborted) setNotice(err instanceof Error ? err.message : 'Could not connect to Gmail.')
     } finally {
-      if (!controller.signal.aborted) setBusy(false)
+      if (!controller.signal.aborted) setAction(null)
     }
   }
 
-  return <section className="mail-panel" aria-label="Gmail suggestions">
-    <button className="mail-line mail-toggle" type="button" onClick={toggle} aria-expanded={open}>
-      <Mail size={21} /><span>Gmail suggestions</span>
-      <small>{connection ? 'Connected' : 'Optional'}</small>
-      <ChevronDown className={open ? 'expanded' : ''} size={18} />
-    </button>
-    <div hidden={!open}>
-      <div className="mail-body">
-        {notice && <p role="status">{notice}</p>}
-        {connection ? <Inbox ledger={props} connection={connection} end={end} /> : <>
-          <h2>Find payments between people</h2>
-          <p>Connect your own Gmail to check the last 30 days of Indian bank alerts. Google grants read access to your mailbox. TallyBack searches supported banks and matches names to your contacts and existing dues on this device.</p>
-          <p>On-device AI filters routine spending. Check each match before sharing the amount and a receipt image with the other person. No emails are sent or changed.</p>
-          <small>Access lasts until you reload, sign out or the Google token expires. Your phone sign-in stays separate.</small>
-          {gmailClientId ? <button className="primary-button" type="button" disabled={!ready || busy} onClick={connect}>
-            {busy ? 'Connecting…' : 'Connect Gmail'}
-          </button> : <p>Google access is awaiting setup. You can still add payments manually.</p>}
-        </>}
-        <small><a href="/privacy" target="_blank" rel="noreferrer">Privacy and supported banks</a> • <a href={manage} target="_blank" rel="noreferrer">Manage Google access</a></small>
+  async function disconnect() {
+    if (!connection || action) return
+    setAction('disconnect')
+    onChange(undefined)
+    const removed = await revoke(connection).catch(() => false)
+    setNotice(removed ? 'Gmail disconnected.' : 'Disconnected from this tab. Remove remaining access in your Google Account.')
+    setAction(null)
+  }
+
+  return <div className="mail-settings">
+    {notice && <p role="status">{notice}</p>}
+    {connection ? <>
+      <div className="mail-account" role="status">
+        <Mail size={22} aria-hidden="true" />
+        <div><strong>{connection.email}</strong><small>Connected with read-only access</small></div>
       </div>
-    </div>
-  </section>
+      <p>Review payment suggestions on Dues. TallyBack checks for new bank alerts every five minutes while this tab is active.</p>
+      <button type="button" className="secondary-button" disabled={Boolean(action)} onClick={disconnect}>Disconnect Gmail</button>
+    </> : action === 'disconnect' ? <p role="status">Disconnecting…</p> : <>
+      <p>Find payments from the last 30 days on Dues. Google grants read access to your mailbox. TallyBack searches supported Indian bank alerts and matches names to your contacts and existing dues on this device.</p>
+      <p>On-device AI filters routine spending. Review each match before sharing the amount and receipt image. TallyBack cannot send or edit emails.</p>
+      {gmailClientId ? <button className="primary-button" type="button" disabled={!ready || Boolean(action)} onClick={connect}>
+        {action ? 'Connecting…' : 'Connect Gmail'}
+      </button> : <p>Google access is awaiting setup. You can still add payments manually.</p>}
+    </>}
+    <small>Reloading, signing out or token expiry ends this tab’s connection. Your phone sign-in stays separate.</small>
+    <small><a href="/privacy" target="_blank" rel="noreferrer">Privacy and supported banks</a> • <a href={manage} target="_blank" rel="noreferrer">Manage Google access</a></small>
+  </div>
 }

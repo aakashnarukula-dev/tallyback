@@ -513,6 +513,13 @@ textarea { vertical-align: top; resize: vertical; }
 }
 
 /* Private Gmail review inside Dues */
+.mail-dialog { border: 0; width: min(480px, calc(100% - 24px)); max-width: none; }
+.mail-dialog::backdrop { background: var(--scrim); }
+.mail-settings { display: grid; gap: 16px; font-size: 15px; overflow-wrap: anywhere; }
+.mail-account { display: flex; gap: 12px; align-items: center; padding: 14px; border-radius: var(--radius-control); background: var(--surface-low); }
+.mail-account small { display: block; }
+.mail-heading { display: flex; align-items: center; padding-right: 8px; }
+.mail-heading .mail-toggle { min-width: 0; }
 .mail-panel { margin-block-start: 14px; color: var(--ink); background: var(--surface-card); border-radius: var(--radius-card); overflow-wrap: anywhere; }
 .mail-line { display: flex; align-items: center; width: 100%; gap: 12px; text-align: start; min-height: 54px; padding: 10px 16px; }
 .mail-toggle { color: var(--primary); font-weight: 600; border-radius: var(--radius-card); }
@@ -521,9 +528,7 @@ textarea { vertical-align: top; resize: vertical; }
 .mail-panel small { color: var(--muted); display: block; font-weight: 450; }
 .mail-body, .mail-review, .mail-privacy { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
 .mail-body { padding: 0 16px 18px; font-size: 15px; }
-.mail-body > .mail-line { padding: 0; }
-.mail-body > .primary-button, .mail-review button { justify-self: start; }
-.mail-body h2 { font-size: 20px; }
+.mail-review button { justify-self: start; }
 .mail-privacy { max-width: 740px; line-height: 1.65; }
 .mail-privacy h2 { margin-top: 16px; font-size: 21px; }
 .mail-row { border-top: 1px solid var(--rule); }
@@ -539,7 +544,5 @@ textarea { vertical-align: top; resize: vertical; }
 @media (max-width: 480px) {
   .mail-line { gap: 8px; padding-inline: 12px; }
   .mail-body, .mail-review { padding-inline: 12px; }
-  .mail-body > .mail-line { flex-wrap: wrap; }
-  .mail-body > .mail-line span { flex-basis: 100%; }
   .mail-review button { width: 100%; }
 }
