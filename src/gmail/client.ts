@@ -60,19 +60,57 @@ export function revoke(connection: Connection) {
 }
 
 export class Expired extends Error {}
-async function get<T>(token: string, path: string, signal: AbortSignal): Promise<T> {
+class Retryable extends Error {
+  constructor(readonly retryAfter: number) { super('Gmail is temporarily busy.') }
+}
+
+function pause(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel)
+      resolve()
+    }, ms)
+    function cancel() { clearTimeout(timer); reject(signal.reason) }
+    signal.addEventListener('abort', cancel, {once: true})
+  })
+}
+
+async function request<T>(token: string, path: string, signal: AbortSignal): Promise<T> {
   const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/' + path, {
     headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', redirect: 'error',
     signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
   })
   if (response.status === 401) throw new Expired('Gmail access expired. Connect again to refresh.')
+  if (response.status === 403 || response.status === 429 || response.status >= 500) {
+    const reason = response.status === 403 ? await response.json().catch(() => null) : null
+    if (response.status !== 403 || reason?.error?.errors?.some((e: { reason: string }) =>
+        ['userRateLimitExceeded', 'rateLimitExceeded', 'quotaExceeded'].includes(e.reason)) ||
+        /rate limit|quota exceeded/i.test(reason?.error?.message || '')) {
+      throw new Retryable(Number(response.headers.get('Retry-After')) * 1000 || 0)
+    }
+  }
   if (!response.ok) throw new Error('Could not read Gmail. Check access and retry in a few minutes.')
   return response.json()
 }
 
+async function get<T>(token: string, path: string, signal: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await request<T>(token, path, signal) }
+    catch (error) {
+      signal.throwIfAborted()
+      if (attempt >= 6 || !(error instanceof Retryable || error instanceof TypeError ||
+          (error instanceof DOMException && error.name === 'TimeoutError'))) throw error
+      const retryAfter = error instanceof Retryable ? error.retryAfter : 0
+      if (retryAfter > 65000) throw error
+      await pause(Math.max(retryAfter, 1000 * 2 ** attempt) + Math.random() * 500, signal)
+    }
+  }
+}
+
 const banks = [
   'hdfcbank.com','icicibank.com','axisbank.com','sbi.co.in','sbi.bank.in','onlinesbi.com',
-  'kotak.com','indusind.com','yesbank.in','idfcfirstbank.com','federalbank.co.in',
+  'kotak.com','indusind.com','indusind.bank.in','yesbank.in','idfcfirstbank.com','federalbank.co.in',
   'bankofbaroda.in','canarabank.com','pnb.co.in','unionbankofindia.bank.in','aubank.in',
   'hdfcbank.bank.in','icici.bank.in','axis.bank.in','kotak.bank.in','idfcfirst.bank.in',
 ]
@@ -130,7 +168,7 @@ export async function digest(value: string) {
 
 type Listing = { messages?: { id: string }[]; nextPageToken?: string }
 export async function scan(connection: Connection, uid: string, contacts: Person[], signal: AbortSignal,
-  cache: Map<string, Suggestion | null>) {
+  cache: Map<string, Suggestion | null>, onProgress?: (done: number, total: number) => void) {
   const q = 'newer_than:30d -in:sent -in:drafts {' + banks.map(b => 'from:' + b).join(' ') +
     '} {credited debited received sent paid transferred deposited} -subject:OTP -subject:statement'
   const ids: string[] = []
@@ -143,11 +181,19 @@ export async function scan(connection: Connection, uid: string, contacts: Person
   } while (page && ids.length < 300)
   const queue = ids.filter(id => !cache.has(id))
   let failed = 0
-  // Bounded concurrency for Gmail. Never put inbox content in durable caches.
+  let done = ids.length - queue.length
+  onProgress?.(done, ids.length)
+  // Gmail permits 6,000 units per user per minute. A full message costs
+  // 60 units. Share one start schedule across workers with room for listing.
+  let nextRead = 0
   async function worker() {
     while (queue.length) {
       signal.throwIfAborted()
       const id = queue.shift()!
+      const now = Date.now()
+      const wait = Math.max(0, nextRead - now)
+      nextRead = now + wait + 675
+      if (wait) await pause(wait, signal)
       try {
         const message = await get<Message>(connection.token, 'messages/' + encodeURIComponent(id) + '?format=full', signal)
         const alert = extract(message)
@@ -163,6 +209,8 @@ export async function scan(connection: Connection, uid: string, contacts: Person
       } catch (error) {
         if (signal.aborted || error instanceof Expired) throw error
         failed++
+      } finally {
+        if (!signal.aborted) onProgress?.(++done, ids.length)
       }
     }
   }
@@ -172,7 +220,7 @@ export async function scan(connection: Connection, uid: string, contacts: Person
     const s = cache.get(id)
     if (s && !suggestions.has(s.key)) suggestions.set(s.key, s)
   }
-  return { items: [...suggestions.values()], truncated: Boolean(page), failed, count: ids.length }
+  return { items: [...suggestions.values()], truncated: Boolean(page), failed, count: ids.length - failed }
 }
 
 export async function originalImage(connection: Connection, item: Suggestion, signal: AbortSignal) {

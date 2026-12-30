@@ -74,6 +74,7 @@ function Review({ item, owner, entries, payments, uid, onSave, connection }: Pro
   }}>
     <p>{item.uncertain ? 'Is this a personal transfer? Check the name and number.' :
       received ? 'Was this a repayment to you?' : 'What was this payment for?'}</p>
+    {item.bankLabel && <p>Bank label “{item.bankLabel}” may be shortened. Verify the person in Gmail before choosing a number.</p>}
     <small>{item.bank} • {item.date} • {item.method}</small>
     <a href={'https://mail.google.com/mail/?authuser=' + encodeURIComponent(connection.email) + '#all/' + encodeURIComponent(item.id)}
       target="_blank" rel="noreferrer">Check original in Gmail</a>
@@ -121,10 +122,12 @@ export function SuggestionRow(props: Props) {
   const [open, setOpen] = useState(false)
   const { item } = props
   const incoming = item.direction === 'credit'
+  const who = item.candidates.length > 1 ? 'Check contact' :
+    (item.uncertain ? 'Possibly ' : '') + item.candidates[0].name
   const Icon = incoming ? ArrowDownLeft : ArrowUpRight
   return <article className="mail-row">
     <button className="mail-line" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <Icon size={20} /><span>{item.candidates.length === 1 ? item.candidates[0].name : 'Check contact'}
+      <Icon size={20} /><span>{who}
         <small>{item.uncertain ? 'Needs your input' : item.date}</small></span>
       <strong>{money.format(item.amount)}<small>{incoming ? 'Received' : 'Sent'}</small></strong>
       <ChevronDown size={18} className={open ? 'expanded' : ''} />

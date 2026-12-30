@@ -116,3 +116,73 @@ describe('Review and sharing consent', () => {
     expect(onSave.mock.calls[0][0]).toMatchObject({amount:1200.50,contact:friend,entry,image:{name:'redacted-email-excerpt.png'}})
   })
 })
+
+describe('Short UPI labels and balance clauses', () => {
+  const bankAlert = (direction = 'Debited', leg = 'DR', label = 'ANAN', handle = '1234.abc@bank') =>
+    'IndusInd Bank Dear Owner, Your IndusInd Bank Account No. XX0 has been ' + direction +
+    ' for INR 1,235.25 towards UPI/100000000001/' + leg + '/' + label + '/TEST/' + handle +
+    ' . The balance available in your Account is INR 5,000.00. For any further assistance contact us.'
+  const person = { name:'Ananya', phone:'+919000000004' }
+  it.each([['Credited','CR','credit'],['Debited','DR','debit']])('uses %s amount, never the available balance', (word, leg, direction) => {
+    const alert = message(bankAlert(word,leg),'alerts@indusind.bank.in')
+    alert.payload.headers[1].value = 'mx.google.com; dmarc=pass header.from=indusind.bank.in'
+    const parsed = extract(alert)?.transfer
+    expect(parsed).toMatchObject({direction,amount:1235.25,reference:'100000000001',bankLabel:'ANAN'})
+    expect(parsed!.context).not.toContain('5,000')
+    expect(matchContacts(parsed!,[person,friend])).toEqual({candidates:[person],uncertain:true})
+  })
+  it('leaves all same-prefix choices unconfirmed and does not guess from a short handle', () => {
+    const other = {name:'Anand',phone:'+919000000005'}
+    const parsed = parseTransfer(bankAlert(),date)!
+    expect(matchContacts(parsed,[person,other])?.candidates).toEqual([person,other])
+    expect(matchContacts(parsed,[friend])).toBeNull()
+    expect(matchContacts(parseTransfer(bankAlert('Credited','CR','XXXX','9000000002@bank'),date)!,[friend]))
+      .toEqual({candidates:[friend],uncertain:true})
+  })
+  it('rejects contradictory directions, merchant QR codes and multi-transfer notices', () => {
+    expect(parseTransfer(bankAlert('Credited','DR'),date)).toBeNull()
+    expect(matchContacts(parseTransfer(bankAlert('Debited','DR','ANAN','paytmqr123@bank'),date)!,[person])).toBeNull()
+    expect(parseTransfer('INR 40 credited. Balance available INR 300. INR 60 debited.',date)).toBeNull()
+    expect(parseTransfer('INR 300 debited towards RAZORPAY PAYMENTS P. The balance available INR 40.',date)).toBeNull()
+  })
+})
+
+describe('Gmail rate limits and incomplete scans', () => {
+  afterEach(() => vi.useRealTimers())
+  it('spaces full message reads and retries a rate-limited alert', async () => {
+    vi.useFakeTimers()
+    const times: number[] = []
+    const mock = vi.fn(async (url:string) => {
+      if (url.includes('messages?')) return Response.json({messages:[{id:'a'},{id:'b'}]})
+      times.push(Date.now())
+      if (times.length === 1) return Response.json({error:{errors:[{reason:'userRateLimitExceeded'}]}},{status:403})
+      return Response.json(message())
+    })
+    vi.stubGlobal('fetch',mock)
+    const pending = scan(connection,'uid',[friend],new AbortController().signal,new Map())
+    await vi.advanceTimersByTimeAsync(3500)
+    expect(await pending).toMatchObject({failed:0,count:2})
+    expect(times.length).toBe(3)
+    expect(times[1]-times[0]).toBeGreaterThanOrEqual(650)
+    expect(times[2]-times[0]).toBeGreaterThanOrEqual(1000)
+  })
+  it('does not count an unread message as checked or retry access denials', async () => {
+    const mock = vi.fn(async (url:string) => url.includes('messages?') ?
+      Response.json({messages:[{id:'denied'}]}) : Response.json({error:{message:'Permission denied'}},{status:403}))
+    vi.stubGlobal('fetch',mock)
+    expect(await scan(connection,'uid',[friend],new AbortController().signal,new Map())).toMatchObject({failed:1,count:0})
+    expect(mock).toHaveBeenCalledTimes(2)
+  })
+  it('cancels a retry on account switch', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const mock = vi.fn(async () => new Response('',{status:429}))
+    vi.stubGlobal('fetch',mock)
+    const pending=scan(connection,'uid',[friend],controller.signal,new Map())
+    await vi.advanceTimersByTimeAsync(100)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({name:'AbortError'})
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(mock).toHaveBeenCalledOnce()
+  })
+})

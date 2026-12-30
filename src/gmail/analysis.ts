@@ -8,6 +8,7 @@ export type Transfer = {
   date: string
   method: 'UPI' | 'Bank transfer'
   reference?: string
+  bankLabel?: string
   excerpt: string
   context: string
 }
@@ -56,15 +57,18 @@ const outgoing = /\b(?:debited|you paid|you sent|you (?:have )?transferred|paid 
 export function parseTransfer(body: string, date: string): Transfer | null {
   // Stop before support copy ("If this transaction failed...") or marketing.
   const text = body.replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '').replace(/\s+/g, ' ')
-    .split(/if (?:you|this|not)|do not share|never share|for (?:any )?(?:queries|assistance)|please do not reply|warm regards|disclaimer/i)[0].trim().slice(0, 1800)
-  if (unsafe.test(text) || routine.test(text)) return null
+    .split(/\bif (?:you|this|not)|do not share|never share|for (?:any )?(?:further )?(?:queries|assistance)|please do not reply|warm regards|disclaimer/i)[0].trim().slice(0, 1800)
+  // A balance is not a second transfer. Only trim explicit balance clauses,
+  // and never discard a status warning or a second transfer as a footer.
+  if (unsafe.test(text)) return null
+  const context = text.split(/\b(?:available|avl\.?|avail\.?) (?:a\/c )?bal(?:ance)?\b|\bbalance(?:\s+available\b|\s*[:=-])/i)[0]
+  if (routine.test(context) || /\b(?:credited|debited|received|sent|paid)\b/i.test(text.slice(context.length))) return null
   // Some banks describe both legs: “your account was debited and X
   // credited”. Only trust the first leg when the owner is explicit.
   const own = text.match(/\byour (?:bank )?(?:a\/c|account)\b.{0,55}?\b(credited|debited)\b/i)?.[1].toLowerCase()
   const credit = own ? own === 'credited' : incoming.test(text)
   const debit = own ? own === 'debited' : outgoing.test(text)
   if (credit === debit) return null
-  const context = text.split(/\b(?:available|avl\.?|avail\.?) (?:a\/c )?bal(?:ance)?\b|\bbalance\s*[:=-]/i)[0]
   const amounts = [...context.matchAll(amountPattern)]
   if (amounts.length !== 1) return null
   const raw = amounts[0][1].replace(/,$/, '')
@@ -73,11 +77,16 @@ export function parseTransfer(body: string, date: string): Transfer | null {
   if (!(amount > 0 && amount <= 100000000)) return null
   const marker = context.match(credit ? incoming : outgoing)
   if (!marker || Math.abs(marker.index! - amounts[0].index!) > 180) return null
-  const reference = context.match(/\b(?:utr|(?:upi\s*)?ref(?:erence)?|(?:transaction|txn|upi transaction)\s*id)(?:\s*(?:no|number|id))?[\s.:#-]*([a-z\d]{8,32})\b/i)?.[1]
+  // IndusInd truncates the beneficiary in UPI/reference/DR/name/bank/VPA.
+  // Preserve that short label only as a clue. Reject contradictory legs.
+  const upi = context.match(/\bUPI\s*\/\s*(\d{8,18})\s*\/\s*(DR|CR)\s*\/\s*([^/]{1,50})\//i)
+  if (upi && (upi[2].toUpperCase() === 'CR') !== credit) return null
+  const bankLabel = upi?.[3].trim()
+  const reference = upi?.[1] ?? context.match(/\b(?:utr|(?:upi\s*)?ref(?:erence)?|(?:transaction|txn|upi transaction)\s*id)(?:\s*(?:no|number|id))?[\s.:#-]*([a-z\d]{8,32})\b/i)?.[1]
   // Retain original amount and direction phrases in source order. Do not
   // include account numbers, addresses, balances, links or untrusted prose.
   const excerpt = [amounts[0], marker].sort((a, b) => a.index! - b.index!).map(m => m[0]).join(' … ')
-  return { direction: credit ? 'credit' : 'debit', amount, date, method: /\bupi\b|\bvpa\b/i.test(context) ? 'UPI' : 'Bank transfer',
+  return { bankLabel, direction: credit ? 'credit' : 'debit', amount, date, method: /\bupi\b|\bvpa\b/i.test(context) ? 'UPI' : 'Bank transfer',
     reference: reference && /\d/.test(reference) ? reference.toUpperCase() : undefined, context, excerpt }
 }
 
@@ -85,14 +94,21 @@ const canonical = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p
 export function matchContacts(transfer: Transfer, people: Person[]) {
   // Ignore greetings, signatures and handles. A match must be in the transfer
   // details. A partial or shared name always needs explicit selection.
-  const details = transfer.context.replace(/^(?:hi|dear|hello)\s+[^,!:]{1,50}[,!:]/i, '')
-    .replace(/[\w.+-]+@[\w.-]+/g, ' ')
+  const upi = transfer.bankLabel
+  const narration = transfer.context.replace(/^.{0,40}?\b(?:hi|dear|hello)\s+[^,!:]{1,50}[,!:]/i, '')
+  // Never infer a phone from an account number, reference or partial VPA.
+  const vpaPhone = upi && narration.match(/\bUPI\/\d+\/(?:DR|CR)\/[^/]+\/[^/]+\/(?:91)?([6-9]\d{9})@[a-z\d.-]+/i)?.[1]
+  const details = upi || narration.replace(/[\w.+-]+@[\w.-]+/g, ' ')
+  if (upi && /\b(?:p2m|merchant|paytmqr|bharatpe|phonepeqr|gpayqr)|\b(?:q[0-9]{6,}|paytmqr\w*|bharatpe\w*)@/i.test(narration)) return null
   const text = ' ' + canonical(details) + ' '
+  const label = canonical(upi || '')
   const candidates = people.filter(person => {
+    if (vpaPhone && normalizePhone(person.phone) === vpaPhone) return true
     const name = canonical(person.name)
     const first = name.split(' ')[0]
     if (/^(?:bank|debit|payment|transaction|upi|credit|your|account|transfer|inr|paid|received|sent|debited|credited|from|customer)$/.test(first)) return false
-    return /\p{L}/u.test(name) && name.length >= 3 && (text.includes(' ' + name + ' ') ||
+    const shortLabel = /^\p{L}{4}$/u.test(label) && first.startsWith(label)
+    return /\p{L}/u.test(name) && name.length >= 3 && (shortLabel || text.includes(' ' + name + ' ') ||
       (first.length >= 4 && text.includes(' ' + first + ' ')))
   })
   if (!candidates.length) return null
@@ -103,7 +119,7 @@ export function matchContacts(transfer: Transfer, people: Person[]) {
   const tokens = words(near).filter(word => vocabulary.has(word))
   const score = logLikelihood(personal, tokens) - logLikelihood(purchase, tokens)
   if (score < -0.65 || /\b(?:stores?|mart|shop|cafe|traders|enterprises|foods|retail|bakery|travels|textiles|electronics|services|solutions)\b/i.test(near)) return null
-  return { candidates, uncertain: candidates.length !== 1 || score < 0.45 ||
+  return { candidates, uncertain: Boolean(upi) || candidates.length !== 1 || score < 0.45 ||
     !text.includes(' ' + canonical(candidates[0].name) + ' ') }
 }
 

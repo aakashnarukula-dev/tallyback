@@ -14,6 +14,7 @@ function Inbox({ ledger, connection, end }: {
   ledger: Props; connection: Connection; end: (message: string) => void
 }) {
   const [results, setResults] = useState<Results>()
+  const [progress, setProgress] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [decisions, setDecisions] = useState<Map<string,string>>()
@@ -44,9 +45,13 @@ function Inbox({ ledger, connection, end }: {
       running = true
       last = Date.now()
       setBusy(true)
+      setProgress('')
       setError('')
       try {
-        const result = await scan(connection, uid, JSON.parse(directory), signal, cache.current.items)
+        const result = await scan(connection, uid, JSON.parse(directory), signal, cache.current.items,
+          (done, total) => {
+            if (!signal.aborted && (done % 5 === 0 || done === total)) setProgress(done + ' of ' + total)
+          })
         if (!signal.aborted) setResults(result)
       } catch (err) {
         if (signal.aborted) return
@@ -70,7 +75,8 @@ function Inbox({ ledger, connection, end }: {
 
   const items = results?.items.filter(item => decisions && !decisions.has(item.key)) || []
   const skipped = results?.items.filter(item => decisions?.get(item.key) === 'skipped') || []
-  const total = (direction: Suggestion['direction']) => money.format(items.reduce((sum, item) =>
+  const clearMatches = items.filter(item => !item.uncertain)
+  const total = (direction: Suggestion['direction']) => money.format(clearMatches.reduce((sum, item) =>
     item.direction === direction ? sum + item.amount : sum, 0))
   return <>
     <div className="mail-line">
@@ -85,8 +91,10 @@ function Inbox({ ledger, connection, end }: {
     </div>
     {error && <p role="alert">{error}</p>}
     <div role="status">
-      {busy ? 'Checking recent bank alerts…' : results && decisions && <>
-        {items.length ? <strong>{items.length} to review • {total('credit')} received • {total('debit')} sent</strong> :
+      {busy ? 'Checking recent bank alerts… ' + progress : !error && results && decisions && <>
+        {items.length ? <strong>{items.length} to review{clearMatches.length > 0 && <> • {total('credit')} received • {total('debit')} sent</>}
+          {clearMatches.length !== items.length && <small>Uncertain matches are excluded from totals.</small>}</strong> :
+          results.failed || results.truncated ? 'Scan incomplete. Some payments may be missing.' :
           'No new personal transfers matched your contacts.'}
         <small>{results.count} emails checked{results.truncated ? ' (latest 300 only)' : ''}.
           {results.failed ? ' Could not read ' + results.failed + '. Refresh to retry.' : ''}
