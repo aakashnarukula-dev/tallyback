@@ -1,3 +1,4 @@
+import { markImported } from './gmail/decisions'
 import {
   collection,
   doc,
@@ -23,6 +24,7 @@ import { applyApprovedPayment, applyRepaymentDecision, entryRemainingAmount, has
 import { MAX_PAYMENT_SCREENSHOTS } from './firebase-storage'
 
 export type RepaymentDraft = {
+  importKey?: string
   amount: number
   method: PaymentMethod
   paidAt: string
@@ -79,6 +81,11 @@ export async function createRepaymentRequest(
     const entrySnapshot = await transaction.get(entryRef)
     if (!entrySnapshot.exists()) throw new Error('This due no longer exists.')
     const liveEntry = { id: entrySnapshot.id, ...entrySnapshot.data() } as LedgerEntry
+    if (draft.importKey && (liveEntry.review || liveEntry.lender.phone !== entry.lender.phone ||
+      liveEntry.borrower.phone !== entry.borrower.phone || liveEntry.createdBy !== entry.createdBy)) {
+      throw new Error('Due changed. Review the participants again.')
+    }
+    markImported(database, transaction, borrowerId, draft.importKey)
     if (liveEntry.pendingRepaymentId) {
       throw new Error('This due already has a payment waiting for review.')
     }
@@ -290,7 +297,7 @@ export async function recordLenderPayments(
   allocations: LenderPaymentAllocation[],
   lenderId: string,
   lender: Person,
-  draft: Pick<RepaymentDraft, 'method' | 'paidAt'>,
+  draft: Pick<RepaymentDraft, 'method' | 'paidAt' | 'importKey'>,
 ) {
   if (!allocations.length) throw new Error('Select at least one due.')
   if (new Set(allocations.map(({ entry }) => entry.id)).size !== allocations.length) {
@@ -328,6 +335,9 @@ export async function recordLenderPayments(
       if (!entrySnapshot.exists()) throw new Error('This due no longer exists.')
 
       const liveEntry = { id: entrySnapshot.id, ...entrySnapshot.data() } as LedgerEntry
+      if (draft.importKey && (liveEntry.review || liveEntry.borrower.phone !== allocation.entry.borrower.phone)) {
+        throw new Error('Due changed. Review the participants again.')
+      }
       if (liveEntry.createdBy !== lenderId || phoneIdentity(lender.phone) !== phoneIdentity(liveEntry.lender.phone)) {
         throw new Error('Only lender can record payment on this due.')
       }
@@ -341,6 +351,7 @@ export async function recordLenderPayments(
       prepared.push({ allocation, liveEntry, nextBalance, splitReference, pageRef, pageSnapshot, ...refs[index] })
     }
 
+    markImported(database, transaction, lenderId, draft.importKey)
     const recordedAt = new Date().toISOString()
     const splitRecipients = new Map<string, SplitRecipientStatus[]>()
     for (const {

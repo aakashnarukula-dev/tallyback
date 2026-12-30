@@ -1,3 +1,5 @@
+import type { Import as GmailImport } from './gmail/Review'
+import Privacy from './gmail/Privacy'
 import { type CSSProperties, ChangeEvent, FormEvent, lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -939,6 +941,7 @@ function LoginScreen() {
                 {truecallerWorking ? 'Waiting for Truecaller…' : 'Continue with Truecaller'}
               </button>
             )}
+            <small>Optional Gmail payment suggestions • <a href="/privacy">Privacy</a></small>
             <div id="recaptcha-container" />
           </form>
         </section>
@@ -3552,7 +3555,9 @@ function PersonDrawer({
   )
 }
 
-function TallyBackApp({ profile }: { profile: Person }) {
+const GmailPanel = lazy(() => import('./gmail/GmailPanel'))
+
+function TallyBackApp({ profile, uid }: { profile: Person; uid: string }) {
   const [currentUser, setCurrentUser] = useState(profile)
   const [entries, setEntries] = useState<LedgerEntry[]>([])
   const [contacts, setContacts] = useState<SavedContact[]>([])
@@ -4088,11 +4093,36 @@ function TallyBackApp({ profile }: { profile: Person }) {
     }
   }
 
-  async function saveEntry(entry: LedgerEntry) {
+  async function saveMailPayment(data: GmailImport) {
+    const user = auth?.currentUser
+    if (!user || user.uid !== uid || await getAuthenticatedPhone(user, true) !== toE164(currentUser.phone)) {
+      throw new Error('Check your signed-in number.')
+    }
+    if (auth?.currentUser !== user) throw new Error('Account changed.')
+    if (data.entry) {
+      const action = data.direction === 'credit' ? saveLenderPayment : sendRepayment
+      await action(data.entry, { amount: data.amount, method: data.method, paidAt: data.date,
+        note: '', importKey: data.key, proofFiles: [data.image] })
+      return
+    }
+    if (data.direction !== 'debit' || !data.occasion) throw new Error('Check your loan details.')
+    const id = crypto.randomUUID()
+    const screenshots = await uploadPaymentScreenshots(id, uid, [data.image])
+    try {
+      if (auth?.currentUser !== user) throw new Error('Account changed.')
+      await saveEntry({ id, amount: data.amount, method: data.method, occasion: data.occasion, date: data.date,
+        borrower: data.contact, lender: currentUser, status: 'open', screenshots }, data.key)
+    } catch (error) {
+      await deletePaymentScreenshots(screenshots)
+      throw error
+    }
+  }
+
+  async function saveEntry(entry: LedgerEntry, importKey?: string) {
     try {
       if (auth?.currentUser) {
         const creatorUid = auth.currentUser.uid
-        await createFirebaseEntry(entry, creatorUid)
+        await createFirebaseEntry(entry, creatorUid, importKey)
         setEntries((currentEntries) => [
           {
             ...entry,
@@ -4489,8 +4519,7 @@ function TallyBackApp({ profile }: { profile: Person }) {
 
         <div className="workspace">
           <section className="ledger-column">
-            {view === 'ledger' ? (
-              <section className="people-workspace">
+            <section hidden={view !== 'ledger'} className="people-workspace">
                 <div className="balance-overview" aria-label="Outstanding balances">
                   <div className="balance-tile receive">
                     <span className="switch-icon"><ArrowDownLeft size={23} aria-hidden="true" /></span>
@@ -4503,6 +4532,13 @@ function TallyBackApp({ profile }: { profile: Person }) {
                     <strong>{ledgerLoading ? <SkeletonBar width={110} height={29} /> : ledgerError ? 'Unavailable' : money.format(ledgerTotals.payable)}</strong>
                   </div>
                 </div>
+                {!ledgerLoading && !ledgerError && !requiresProfileName && (
+                  <Suspense fallback={null}>
+                    <GmailPanel uid={uid} owner={currentUser} entries={entries} contacts={contacts}
+                      payments={repaymentRequests} onSave={saveMailPayment} />
+                  </Suspense>
+                )}
+                {view === 'ledger' && <>
                 <div className="people-toolbar">
                   <div className="people-toolbar-heading">
                     <h2>People</h2>
@@ -4583,8 +4619,9 @@ function TallyBackApp({ profile }: { profile: Person }) {
                     </div>
                   ) : null}
                 </div>
-              </section>
-            ) : view === 'activity' ? (
+                </>}
+            </section>
+            {view === 'ledger' ? null : view === 'activity' ? (
               <section className="activity-view">
                 <div className="activity-tabs segmented-toggle" role="group" aria-label="Activity direction">
                   <button type="button" aria-pressed={direction === 'receivable'} onClick={() => setDirection('receivable')}>To receive</button>
@@ -4855,10 +4892,11 @@ function SignedInApp() {
     )
   }
   if (!session) return <LoginScreen />
-  return <TallyBackApp key={`${session.uid}:${session.profile.phone}`} profile={session.profile} />
+  return <TallyBackApp key={`${session.uid}:${session.profile.phone}`} profile={session.profile} uid={session.uid} />
 }
 
 function App() {
+  if (/^\/privacy\/?$/.test(window.location.pathname)) return <Privacy />
   const match = window.location.pathname.match(/^\/split\/([a-z0-9-]+)\/?$/i)
   if (match) return (
     <Suspense fallback={<main className="split-public-state"><LoaderCircle className="spin" size={25} /><strong>Opening shared expense…</strong></main>}>

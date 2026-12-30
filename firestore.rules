@@ -1017,6 +1017,19 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Only opaque deduplication keys, never messages or OAuth credentials.
+    match /users/{userId}/mailDecisions/{key} {
+      allow read: if signedInWithPhone() && request.auth.uid == userId;
+      allow create: if signedInWithPhone() && request.auth.uid == userId
+        && key.matches('^[a-f0-9]{64}$')
+        && request.resource.data.keys().hasOnly(['outcome', 'createdAt'])
+        && request.resource.data.outcome in ['skipped', 'added']
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if signedInWithPhone() && request.auth.uid == userId
+        && resource.data.outcome == 'skipped';
+    }
+
     match /users/{userId}/contacts/{contactId} {
       allow read: if activeSession() && request.auth.uid == userId;
       allow create, update: if activeSession()

@@ -511,3 +511,35 @@ textarea { vertical-align: top; resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+
+/* Private Gmail review inside Dues */
+.mail-panel { margin-block-start: 14px; color: var(--ink); background: var(--surface-card); border-radius: var(--radius-card); overflow-wrap: anywhere; }
+.mail-line { display: flex; align-items: center; width: 100%; gap: 12px; text-align: start; min-height: 54px; padding: 10px 16px; }
+.mail-toggle { color: var(--primary); font-weight: 600; border-radius: var(--radius-card); }
+.mail-line > span { min-width: 0; flex: 1; }
+.mail-line strong { text-align: end; font-variant-numeric: tabular-nums; }
+.mail-panel small { color: var(--muted); display: block; font-weight: 450; }
+.mail-body, .mail-review, .mail-privacy { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+.mail-body { padding: 0 16px 18px; font-size: 15px; }
+.mail-body > .mail-line { padding: 0; }
+.mail-body > .primary-button, .mail-review button { justify-self: start; }
+.mail-body h2 { font-size: 20px; }
+.mail-privacy { max-width: 740px; line-height: 1.65; }
+.mail-privacy h2 { margin-top: 16px; font-size: 21px; }
+.mail-row { border-top: 1px solid var(--rule); }
+.mail-row .mail-line { padding-inline: 0; }
+.mail-row svg { color: var(--primary); }
+.mail-review { margin: 0; min-width: 0; border: 0; padding: 16px; background: var(--surface-low); border-radius: var(--radius-control); }
+.mail-review label { min-width: 0; font-weight: 550; display: grid; gap: 6px; }
+.mail-review select, .mail-review input:not([type=checkbox]) { padding: 10px; background: var(--surface-card); width: 100%; border: 1px solid var(--outline); border-radius: var(--radius-control); min-height: 48px; }
+.mail-review .mail-check { display: flex; align-items: center; gap: 12px; min-height: 48px; cursor: pointer; }
+.mail-check input { width: 21px; height: 21px; flex: none; accent-color: var(--primary); }
+.mail-image { max-width: min(100%, 480px); max-height: 480px; object-fit: contain; border-radius: var(--radius-control); }
+.mail-warning, .mail-panel [role=alert] { color: var(--error); }
+@media (max-width: 480px) {
+  .mail-line { gap: 8px; padding-inline: 12px; }
+  .mail-body, .mail-review { padding-inline: 12px; }
+  .mail-body > .mail-line { flex-wrap: wrap; }
+  .mail-body > .mail-line span { flex-basis: 100%; }
+  .mail-review button { width: 100%; }
+}

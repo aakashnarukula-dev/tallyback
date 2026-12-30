@@ -1,3 +1,4 @@
+import { markImported } from './gmail/decisions'
 import {
   collection,
   deleteField,
@@ -93,7 +94,7 @@ export function subscribeToEntries(
   )
 }
 
-export async function createEntry(entry: LedgerEntry, uid: string) {
+export async function createEntry(entry: LedgerEntry, uid: string, importKey?: string) {
   if ((entry.screenshots?.length ?? 0) > MAX_PAYMENT_SCREENSHOTS) throw new Error('Attach only one receiver screenshot.')
   const database = requireDatabase()
   const lenderPhone = toE164(entry.lender.phone)
@@ -138,6 +139,7 @@ export async function createEntry(entry: LedgerEntry, uid: string) {
     amount: entry.amount,
     status: 'open',
   })
+  markImported(database, batch, uid, importKey)
   batch.set(activity.ref, activity.data)
   await batch.commit()
 }

@@ -101,3 +101,48 @@ Production URLs:
 
 - App: <https://tally-back.web.app>
 - API health: <https://tallyback-server.vercel.app/api/health>
+
+## Optional Gmail suggestions
+
+Each signed-in user can connect their own Google account from Dues. The
+browser requests only gmail.readonly via Google Identity Services. Firebase
+phone identity remains authoritative. Never substitute a shared mailbox,
+service account, client secret, admin token or Google sign-in provider.
+
+1. In the release Google Cloud project enable Gmail API. Configure Google
+   Auth Platform for an external audience, with a monitored support address,
+   homepage on the Hosting origin and privacy URL at /privacy. Declare
+   https://www.googleapis.com/auth/gmail.readonly in Data Access.
+2. Create a Web OAuth client with the exact authorized JavaScript origin
+   https://tally-back.web.app. Use separate development credentials for local
+   testing. Set the public client ID as the GitHub Actions repository variable
+   VITE_GMAIL_CLIENT_ID and run Check and deploy. No OAuth secret is used.
+3. While in Testing, add only consenting test accounts. Before general access,
+   complete Google's restricted-scope verification and any required security
+   assessment. The client processes mail on device, but accepted information
+   and receipt images are sent to Firebase. Disclose that transfer in review.
+   See https://developers.google.com/workspace/gmail/api/auth/scopes and
+   https://developers.google.com/workspace/workspace-api-user-data-developer-policy.
+
+The visible tab checks up to 300 recent matching messages every five minutes,
+using one in-memory access token. Reload, logout or expiry requires connecting
+again. Disconnect revokes Google access. There is no background worker or
+refresh token. ChatGPT and paid AI APIs are not used. The local classifier
+uses fixed synthetic examples. A browser with an installed Prompt API model
+can additionally filter likely purchases. Never rely on an alert as bank
+verification. The email delivery date in India is an editable default.
+
+For matching alerts, the user checks the participant number, chooses a due
+or a new loan, previews the image and explicitly confirms sharing. An original
+receipt image is re-encoded to remove metadata. A redacted excerpt is labelled
+as such. Incoming money can reduce an existing receivable, never create debt
+on another user's behalf. A borrower must still receive lender approval.
+Unmatched credits stay private. Owner-only users/{uid}/mailDecisions stores
+only a timestamp and outcome under a digest scoped to UID, mailbox and UTR
+(or message ID). Skips can be restored. Accepted decisions are create-only
+and written atomically with the normal ledger action. Separate alerts without
+a common reference can still require manual duplicate review.
+
+Run npm test and npm run test:firestore-rules. The Gmail fixtures use fake
+messages, OAuth and local model responses. For live checks, use a consenting
+Google tester and inspect suggestions without submitting real ledger entries.

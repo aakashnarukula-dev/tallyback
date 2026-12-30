@@ -303,7 +303,23 @@ try {
     status: 'open',
     occurredAt: serverTimestamp(),
   })
+  const marker = (db, uid = lenderUid, id = 'a') => doc(db, 'users', uid, 'mailDecisions', id.repeat(64))
+  const decision = { outcome: 'added', createdAt: serverTimestamp() }
+  createDue.set(marker(lenderDatabase), decision)
   await assertSucceeds(createDue.commit())
+  await assertSucceeds(getDoc(marker(lenderDatabase)))
+  await assertFails(getDoc(marker(borrowerDatabase)))
+  await assertFails(getDocs(collection(strangerDatabase, 'users', lenderUid, 'mailDecisions')))
+  await assertFails(setDoc(marker(borrowerDatabase), decision))
+  await assertFails(setDoc(marker(lenderDatabase, lenderUid, 'b'), { ...decision, email: 'test' }))
+  await assertFails(deleteDoc(marker(lenderDatabase)))
+  const duplicate = writeBatch(lenderDatabase)
+  duplicate.set(marker(lenderDatabase), decision)
+  duplicate.set(marker(lenderDatabase, lenderUid, 'c'), decision)
+  await assertFails(duplicate.commit())
+  await assertSucceeds(setDoc(marker(lenderDatabase, lenderUid, 'c'), { ...decision, outcome: 'skipped' }))
+  await assertSucceeds(deleteDoc(marker(lenderDatabase, lenderUid, 'c')))
+  await assertSucceeds(setDoc(marker(borrowerDatabase, borrowerUid), decision))
   await assertFails(setDoc(doc(lenderDatabase, 'ledgerEntries', 'multi-screenshot-due'), {
     lender: { ...lender, name: 'Aakash Updated' },
     borrower,
@@ -533,6 +549,7 @@ try {
         }],
       }),
     }
+    if (requestId === 'payment-400') transaction.set(marker(borrowerDatabase, borrowerUid, 'd'), decision)
     transaction.set(requestRef, request)
     transaction.update(entryRef, {
       pendingRepaymentId: requestId,
@@ -787,7 +804,10 @@ try {
     const entryRef = doc(lenderDatabase, 'ledgerEntries', lenderDirectDueId)
     const requestRef = doc(lenderDatabase, 'repaymentRequests', 'direct-400')
     await transaction.get(entryRef)
-    transaction.set(requestRef, lenderRecordedPayment(400))
+    transaction.set(marker(lenderDatabase, lenderUid, 'd'), decision)
+    transaction.set(requestRef, lenderRecordedPayment(400, [
+      { ...screenshot('direct-400'), path: 'ledgerEntries/' + lenderDirectDueId + '/' + lenderUid + '/excerpt.png' },
+    ]))
     transaction.update(entryRef, {
       originalAmount: 1000,
       paidAmount: 400,
