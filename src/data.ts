@@ -39,6 +39,7 @@ export type LedgerEntry = {
   createdBy?: string
   createdAt?: unknown
   updatedAt?: unknown
+  splitEditedAt?: unknown
   lastRepaymentId?: string
   pendingRepaymentId?: string
   historyStarted?: boolean
@@ -176,6 +177,17 @@ export const AVATAR_COLORS = [
 ]
 
 export const normalizePhone = (phone: string) => phone.replace(/\D/g, '').slice(-10)
+
+export function parseIndianMobileNumber(value: string) {
+  const formatted = value.trim()
+  if (!/^[+0-9() .-]+$/.test(formatted)) return ''
+  const digits = formatted.replace(/\D/g, '')
+  if (formatted.startsWith('+')) return /^91[0-9]{10}$/.test(digits) ? digits.slice(2) : ''
+  if (/^[0-9]{10}$/.test(digits)) return digits
+  if (/^0[0-9]{10}$/.test(digits)) return digits.slice(1)
+  if (/^91[0-9]{10}$/.test(digits)) return digits.slice(2)
+  return ''
+}
 
 export const initials = (name: string) =>
   name

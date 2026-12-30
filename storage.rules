@@ -13,7 +13,7 @@ service firebase.storage {
     function signedInWithPhone() {
       return activeSession()
         && tokenPhone() is string
-        && tokenPhone().size() > 0;
+        && tokenPhone().matches('^[+]91[0-9]{10}$');
     }
 
     function tokenPhone() {

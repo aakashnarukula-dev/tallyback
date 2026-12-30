@@ -6,7 +6,7 @@ TallyBack is a lightweight shared ledger for money borrowed, lent, and split bet
 
 - Phone-number-only sign-in with Firebase SMS OTP.
 - Profile-menu **Sign out of all devices** revokes all refresh tokens and broadcasts a private session cutoff. Connected devices running the current app return to sign-in immediately; offline devices sign out when they reconnect. Firestore and Storage rules also reject revoked sessions without waiting for ID-token expiry.
-- Automatic Truecaller sign-in on supported Android browsers, with SMS as fallback and no separate login button.
+- Optional Truecaller sign-in on supported Android browsers, alongside SMS.
 - **You owe me** and **I owe you** ledgers shared by the two mobile numbers on each entry.
 - **Dues** view combines direct loans and every split share, grouped by person.
 - Android device-contact import with manual fallback.
@@ -15,8 +15,8 @@ TallyBack is a lightweight shared ledger for money borrowed, lent, and split bet
 - Creator-only due deletion with confirmation and payment-proof cleanup from both ledgers.
 - One private payment screenshot per due or payment, shared only with that entry's participants.
 - Split-payment owner workspace for creating a collection, adding members, copying its public link, and recording offline payments.
-- Public `/split/:id` payment pages with live progress and a direct UPI payment link to the organizer.
-- Automatic ledger entries for every split member; settling from Dues or an owner-recorded payment settles the same linked split share.
+- Public `/split/:id` payment pages with live progress and a direct UPI payment link to the organizer. A new payment link starts paused and the owner can publish it.
+- A pending split share becomes a shared due when the owner adds the member’s mobile number. An unstarted share can be corrected or withdrawn. Existing repayments and reviews lock the participant binding.
 - Direct UPI payments with no fees: each person can save a UPI ID from the profile menu, and anyone who owes them gets a **Pay via UPI** button (plus a QR code and copyable UPI ID) that opens their UPI app with the amount filled in. Money moves bank to bank; the payer then attaches the UPI screenshot and the receiver approves it.
 
 ## Architecture
@@ -25,9 +25,9 @@ The Vite/React client is hosted by Firebase Hosting. Firebase Authentication and
 
 Server-owned `authSessions/{uid}` documents store the revocation cutoff in seconds. Clients may listen only to their own document and cannot write it. Fresh authentication after the cutoff restores access; token refresh alone does not. The API verifies revocation before authenticated operations.
 
-Contact numbers are stored under each split's private `contacts` subcollection. The public split document contains only display names, share amounts, and payment status. Firestore rules scope the ledger to participants and the split editor to its owner. UPI IDs live in `upiProfiles/{phone}`, which only the owner can write and any signed-in member can read so they can pay that person.
+Contact numbers are stored under each split's private `contacts` subcollection. The public split document includes the organizer, description, participant display names, share amounts and payment status. When shared, it includes the organizer’s payment handle if one is saved. Firestore rules scope the ledger to participants and the split editor to its owner. UPI IDs live in `upiProfiles/{phone}`. Only the verified owner can write a profile. Signed-in members can fetch an individual profile by number for payments and the directory cannot be listed.
 
-On Android, TallyBack prewarms the Truecaller request while authentication loads. A transparent one-use activation layer then launches the prepared deep link from the first real touch, satisfying Chrome's requirement that external apps open from a user gesture without exposing a separate Truecaller button.
+On supported Android browsers, the sign-in page prepares Truecaller and launches it when the user selects Continue with Truecaller.
 
 ## Local setup
 
@@ -47,7 +47,19 @@ Payment-proof previews use authenticated browser downloads. Apply `storage.cors.
 
 Device contacts use the browser Contact Picker API. Supported Android browsers ask users to choose which contacts to share; selected names and mobile numbers then remain saved in TallyBack. Other browsers use manual contact entry.
 
+For browser checks with fixture accounts, use the demo project and Auth, Firestore, and Storage emulators:
+
+```bash
+firebase emulators:start --only auth,firestore,storage --project demo-tallyback
+```
+
+In a second terminal, use `VITE_FIREBASE_EMULATORS=true` with demo Firebase values and run `npm run dev`. The Auth Emulator supplies phone codes locally.
+
 ## Provider setup
+
+### Firebase SMS
+
+Enable Phone in Firebase Authentication, authorize the Hosting domains, allow India in the SMS region policy, and keep the `tally-back` project linked to Cloud Billing. Firebase requires linked billing to send real verification texts. The Auth Emulator can test the sign-in and profile flow without sending SMS.
 
 ### Truecaller
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, Check, LoaderCircle, Share2, ShieldCheck, UsersRound } from 'lucide-react'
 import { SplitPage, subscribePublicSplit } from './firebase-splits'
+import { isFirebaseConfigured } from './firebase'
 import { money } from './currency'
 import { buildUpiPaymentLink } from './upi'
 
@@ -10,13 +11,19 @@ export default function SplitPublicPage({ splitId }: { splitId: string }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
-  useEffect(() => subscribePublicSplit(splitId, (nextPage) => {
-    setPage(nextPage)
-    setLoading(false)
-  }, () => {
-    setError('This split could not be loaded.')
-    setLoading(false)
-  }), [splitId])
+  useEffect(() => {
+    if (!isFirebaseConfigured) return
+    return subscribePublicSplit(splitId, (nextPage) => {
+      setPage(nextPage)
+      setError('')
+      setLoading(false)
+    }, (loadError) => {
+      setPage(null)
+      const denied = (loadError as { code?: string }).code === 'permission-denied'
+      setError(denied ? 'This payment link is paused or no longer exists.' : 'This split could not be loaded. Refresh to try again.')
+      setLoading(false)
+    })
+  }, [splitId])
 
   const paidTotal = useMemo(() => page?.recipients.filter((row) => row.status === 'paid').reduce((sum, row) => sum + row.amount, 0) || 0, [page])
   const paidCount = page?.recipients.filter((row) => row.status === 'paid').length || 0
@@ -34,7 +41,7 @@ export default function SplitPublicPage({ splitId }: { splitId: string }) {
     }
   }
 
-  if (loading) {
+  if (loading && isFirebaseConfigured) {
     return <main className="split-public-state"><LoaderCircle className="spin" size={25} /><strong>Opening shared expense…</strong></main>
   }
 
@@ -87,7 +94,7 @@ export default function SplitPublicPage({ splitId }: { splitId: string }) {
 
       {notice && <p className="split-public-notice" role="status">{notice}</p>}
       <p className="split-public-trust"><ShieldCheck size={16} /> Contact numbers are private. {page.ownerUpiId
-        ? `Payments go straight to ${page.ownerName || 'the organizer'} over UPI with no fees. They mark your share paid once it arrives.`
+        ? `Payments go straight to ${page.ownerName || 'the organizer'} over UPI. They mark your share paid once it arrives.`
         : `Pay ${page.ownerName || 'the organizer'} directly. They mark your share paid once it arrives.`}</p>
     </main>
   )

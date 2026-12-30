@@ -223,6 +223,7 @@ try {
     updatedAt: serverTimestamp(),
   }))
   await assertSucceeds(getDoc(lenderUpiRef(borrowerDatabase)))
+  await assertFails(getDocs(collection(borrowerDatabase, 'upiProfiles')))
   await assertFails(setDoc(lenderUpiRef(borrowerDatabase), {
     upiId: 'borrower@ybl',
     phone: lenderPhone,
@@ -281,6 +282,7 @@ try {
     createdBy: lenderUid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
+    screenshots: [{ ...screenshot('new-due'), path: `ledgerEntries/${newDueId}/${lenderUid}/proof.png` }],
   })
   createDue.set(doc(lenderDatabase, 'ledgerActivities', 'new-due-created'), {
     dueId: newDueId,
@@ -982,6 +984,12 @@ try {
   await assertSucceeds(createSplit.commit())
   await assertSucceeds(getDoc(doc(testEnvironment.unauthenticatedContext().firestore(), 'splitPages', splitId)))
   await assertFails(getDoc(doc(borrowerDatabase, 'splitPages', splitId, 'contacts', splitRecipientId)))
+  await assertSucceeds(getDocs(query(collection(lenderDatabase, 'splitPages'), where('ownerUid', '==', lenderUid))))
+  await assertFails(getDocs(query(collection(borrowerDatabase, 'splitPages'), where('active', '==', true))))
+  await assertFails(getDocs(query(collection(borrowerDatabase, 'splitPages'), where('ownerUid', '==', lenderUid))))
+  await assertSucceeds(getDoc(doc(borrowerDatabase, 'ledgerEntries', splitEntryId)))
+  await assertFails(getDoc(doc(strangerDatabase, 'ledgerEntries', splitEntryId)))
+  await assertFails(deleteDoc(doc(lenderDatabase, 'ledgerEntries', splitEntryId)))
 
   // Reading the entry of a member who has no due yet (added by name only) is
   // refused, not returned empty, so saveSplitPage must treat it as missing.
@@ -1037,6 +1045,20 @@ try {
     eventDate: '2026-10-02',
   })
   await assertSucceeds(editSplit.commit())
+
+  const removeSplitMember = writeBatch(lenderDatabase)
+  removeSplitMember.update(doc(lenderDatabase, 'splitPages', splitId), {
+    recipients: [{ id: ownerRecipientId, name: lender.name, amount: 500, status: 'paid' }],
+    totalAmount: 500,
+    active: false,
+    updatedAt: serverTimestamp(),
+  })
+  removeSplitMember.delete(doc(lenderDatabase, 'splitPages', splitId, 'contacts', splitRecipientId))
+  removeSplitMember.delete(doc(lenderDatabase, 'ledgerEntries', splitEntryId))
+  await assertSucceeds(removeSplitMember.commit())
+  await assertFails(getDoc(doc(borrowerDatabase, 'ledgerEntries', splitEntryId)))
+  await assertFails(getDoc(doc(testEnvironment.unauthenticatedContext().firestore(), 'splitPages', splitId)))
+  await assertSucceeds(getDoc(doc(lenderDatabase, 'splitPages', splitId)))
 
   // Two open sessions receive the cutoff, even after losing private-data access.
   const revocationUid = 'revocation-test-owner'

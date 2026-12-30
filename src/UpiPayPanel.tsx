@@ -24,7 +24,7 @@ export function UpiPayPanel({
   note?: string
 }) {
   const [showQr, setShowQr] = useState(prefersQrCode)
-  const [qrUrl, setQrUrl] = useState('')
+  const [qr, setQr] = useState<{ link: string; url: string } | null>(null)
   const [copied, setCopied] = useState(false)
   const payable = Number.isFinite(amount) && amount > 0
   const link = useMemo(
@@ -33,14 +33,14 @@ export function UpiPayPanel({
   )
 
   useEffect(() => {
-    if (!showQr || !link) return
+    if (!showQr || !link || !payable) return
     let cancelled = false
     import('qrcode')
       .then(({ toString }) => toString(link, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }))
-      .then((svg) => { if (!cancelled) setQrUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`) })
-      .catch(() => { if (!cancelled) setQrUrl('') })
+      .then((svg) => { if (!cancelled) setQr({ link, url: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` }) })
+      .catch(() => { if (!cancelled) setQr({ link, url: '' }) })
     return () => { cancelled = true }
-  }, [showQr, link])
+  }, [showQr, link, payable])
 
   useEffect(() => {
     if (!copied) return
@@ -79,7 +79,7 @@ export function UpiPayPanel({
     <section className="upi-pay-panel" aria-labelledby="upi-pay-title">
       <div className="upi-pay-heading">
         <strong id="upi-pay-title">Pay {payeeName} directly</strong>
-        <span>UPI · no fees</span>
+        <span>UPI</span>
       </div>
       {payable ? (
         <a className="primary-button upi-pay-button" href={link}>
@@ -95,16 +95,17 @@ export function UpiPayPanel({
           {copied ? <Check size={14} /> : <Copy size={14} />}
           <span>{copied ? 'Copied' : upiId}</span>
         </button>
-        <button type="button" className="upi-pay-qr-toggle" onClick={() => setShowQr((open) => !open)} aria-expanded={showQr}>
+        <button type="button" className="upi-pay-qr-toggle" onClick={() => setShowQr((open) => !open)} aria-expanded={showQr && payable} disabled={!payable}>
           <QrCode size={14} /> {showQr ? 'Hide QR' : 'Show QR'}
         </button>
       </div>
-      {showQr ? (
+      {showQr && payable ? (
         <div className="upi-pay-qr">
-          {qrUrl
-            ? <img src={qrUrl} alt={`UPI QR code to pay ${payeeName}${payable ? ` ${money.format(amount)}` : ''}`} />
-            : <LoaderCircle className="spin" size={20} />}
-          <small>Scan with any UPI app</small>
+          {qr?.link === link
+            ? qr.url
+              ? <img src={qr.url} alt={`UPI QR code to pay ${payeeName} ${money.format(amount)}`} />
+              : <small>Could not load the QR code. Use your UPI app or copy the ID.</small>
+            : <LoaderCircle className="spin" size={20} aria-label="Generating QR code" />}
         </div>
       ) : null}
       <p className="upi-pay-hint">After paying, add the UPI screenshot below and send it for approval.</p>

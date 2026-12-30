@@ -2,20 +2,19 @@ import {
   collection,
   deleteField,
   doc,
-  getDoc,
   onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
+  Timestamp,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore'
 import { activityDocument } from './firebase-activity'
-import { LedgerEntry, normalizePhone, Person } from './data'
+import { LedgerEntry, normalizePhone, parseIndianMobileNumber, Person } from './data'
 import { db } from './firebase'
 import { getUpiId, toE164 } from './firebase-ledger'
-import { entryOriginalAmount, entryPaidAmount } from './ledger-calculations'
+import { entryOriginalAmount, entryPaidAmount, hasValidMoneyPrecision } from './ledger-calculations'
 
 export type SplitRecipient = {
   id: string
@@ -51,6 +50,7 @@ export type SplitDraftRecipient = SplitRecipient & { phone: string }
 
 export type SplitDraft = Omit<SplitPage, 'id' | 'ownerUid' | 'ownerName' | 'ownerUpiId' | 'currency' | 'totalAmount' | 'recipients'> & {
   id?: string
+  revision?: unknown
   recipients: SplitDraftRecipient[]
 }
 
@@ -66,7 +66,7 @@ export function newRecipient(): SplitDraftRecipient {
 
 export function createSplitId(title: string) {
   const base = title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 42) || 'shared-expense'
-  const suffix = Math.random().toString(36).slice(2, 8)
+  const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 16)
   return `${base}-${suffix}`
 }
 
@@ -78,7 +78,7 @@ export function subscribeOwnedSplits(uid: string, onChange: (pages: SplitPage[])
   const pagesQuery = query(collection(requireDatabase(), 'splitPages'), where('ownerUid', '==', uid))
   return onSnapshot(pagesQuery, (snapshot) => {
     const pages = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }) as SplitPage)
-    pages.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    pages.sort((a, b) => splitUpdatedAt(b) - splitUpdatedAt(a))
     onChange(pages)
   }, onError)
 }
@@ -97,175 +97,158 @@ export function subscribeSplitContacts(splitId: string, onChange: (contacts: Rec
   }, onError)
 }
 
+function splitUpdatedAt(page: SplitPage) {
+  return page.updatedAt instanceof Timestamp ? page.updatedAt.toMillis() : 0
+}
+
+function hasShareHistory(entry: LedgerEntry) {
+  return entry.status !== 'open' || entry.historyStarted || entry.review || entry.pendingRepaymentId
+    || entry.lastRepaymentId || entryPaidAmount(entry) > 0
+}
+
 export async function saveSplitPage(draft: SplitDraft, uid: string, owner: Person) {
   const title = draft.title.trim().slice(0, 100)
   if (!title) throw new Error('Give this split a title.')
-  const recipients = draft.recipients.map((row) => ({
-    ...row,
-    name: row.name.trim().slice(0, 80),
-    phone: normalizePhone(row.phone),
-    amount: Number(row.amount),
-  }))
-  if (!recipients.length) throw new Error('Add at least one person.')
-  // A number is optional: a member added by name only has no due until their
-  // number is filled in.
-  if (recipients.some((row) => !row.name || (row.phone && row.phone.length !== 10) || !Number.isFinite(row.amount) || row.amount <= 0)) {
-    throw new Error('Each person needs a name, an amount, and a 10-digit number if you add one.')
-  }
+  if (!draft.recipients.length || draft.recipients.length > 50) throw new Error('Add between 1 and 50 shares.')
+  const recipients = draft.recipients.map((row) => {
+    const name = row.name.trim().slice(0, 80)
+    const phone = parseIndianMobileNumber(row.phone)
+    const amount = Number(row.amount)
+    if (!name || (row.phone.trim() && !phone) || amount <= 0 || amount > 100000 || !hasValidMoneyPrecision(amount)) {
+      throw new Error('Each share needs a name, an amount from ₹0.01 to ₹1,00,000, and a valid Indian mobile number if provided.')
+    }
+    return { ...row, name, phone, amount }
+  })
   const phones = recipients.map((row) => row.phone).filter(Boolean)
   if (new Set(phones).size !== phones.length) throw new Error('Each person can appear only once in a split.')
-  // A split is the whole group's cost, so the owner is listed with their own
-  // share. That share is already paid (they paid the bill) and is never a due.
   const ownerPhone = normalizePhone(owner.phone)
-  const isOwnerRow = (row: { phone: string }) => Boolean(row.phone) && row.phone === ownerPhone
-
   const database = requireDatabase()
   const splitId = draft.id || createSplitId(title)
   const pageRef = doc(database, 'splitPages', splitId)
-  const [existingSnapshot, ownerUpiId] = await Promise.all([getDoc(pageRef), getUpiId(owner.phone)])
-  const existingPage = existingSnapshot.exists() ? existingSnapshot.data() as SplitPage : null
-  const existingRecipients = new Map((existingPage?.recipients || []).map((row) => [row.id, row]))
-  const nextRecipients: SplitRecipient[] = recipients.map((row) => {
-    const existing = existingRecipients.get(row.id)
-    if (isOwnerRow(row)) {
-      return {
-        id: row.id,
+  const ownerUpiId = await getUpiId(owner.phone)
+  const now = new Date()
+  const paidAt = now.toISOString()
+  const date = paidAt.slice(0, 10)
+  const occasion = title.slice(0, 80)
+
+  await runTransaction(database, async (transaction) => {
+    // A new document has no owner in Firestore yet. A freshly generated ID
+    // needs only a creation write, which the rules protect against overwrites.
+    const existingSnapshot = draft.id ? await transaction.get(pageRef) : null
+    const existingPage = existingSnapshot?.data() as SplitPage | undefined
+    if (draft.id && existingPage?.ownerUid !== uid) throw new Error('This split is unavailable for your account.')
+    if (existingPage?.updatedAt instanceof Timestamp && draft.revision instanceof Timestamp
+      && !existingPage.updatedAt.isEqual(draft.revision)) {
+      throw new Error('This split changed since you opened it. Reload the latest version before saving.')
+    }
+
+    const existingRecipients = new Map((existingPage?.recipients ?? []).map((row) => [row.id, row]))
+    const existingEntries = new Map(await Promise.all(
+      (existingPage?.recipients ?? []).filter((row) => row.ledgerEntryId && row.status !== 'paid').map(async (row) => {
+        const snapshot = await transaction.get(doc(database, 'ledgerEntries', row.ledgerEntryId!))
+        if (!snapshot.exists()) throw new Error(`The due for ${row.name} could not be found.`)
+        return [row.id, { id: snapshot.id, ...snapshot.data() } as LedgerEntry] as const
+      }),
+    ))
+    const withdrawn = (existingPage?.recipients ?? []).filter((row) => {
+      const entry = existingEntries.get(row.id)
+      const replacement = recipients.find((candidate) => candidate.id === row.id)
+      return entry && (!replacement || replacement.phone !== normalizePhone(entry.borrower.phone))
+    })
+    if (withdrawn.length > 15) {
+      throw new Error('Save up to 15 linked mobile number corrections or removals at a time.')
+    }
+    const nextRecipients: SplitRecipient[] = []
+
+    for (const row of recipients) {
+      const existing = existingRecipients.get(row.id)
+      const currentEntry = existingEntries.get(row.id)
+      const wasReassigned = currentEntry && normalizePhone(currentEntry.borrower.phone) !== row.phone
+      if (wasReassigned && hasShareHistory(currentEntry)) {
+        throw new Error(`${row.name}'s mobile number is locked because there is payment or review history.`)
+      }
+      const id = wasReassigned ? newRecipient().id : row.id
+      const ownShare = row.phone === ownerPhone
+      if (existing?.status === 'paid' && !ownShare && existing.amount !== row.amount) {
+        throw new Error(`${row.name}'s paid amount is locked.`)
+      }
+      const alreadyPaid = ownShare || existing?.status === 'paid'
+      const entryId = !wasReassigned && existing?.ledgerEntryId
+        ? existing.ledgerEntryId
+        : row.phone && !alreadyPaid ? ledgerId(splitId, id) : undefined
+      const next: SplitRecipient = {
+        id,
         name: row.name,
         amount: row.amount,
-        status: 'paid',
-        paidAt: existing?.paidAt || new Date().toISOString(),
+        status: alreadyPaid ? 'paid' : 'pending',
+        ...(alreadyPaid ? { paidAt: existing?.paidAt || paidAt } : {}),
+        ...(entryId ? { ledgerEntryId: entryId } : {}),
       }
-    }
-    return {
-      id: row.id,
-      name: row.name,
-      amount: row.amount,
-      status: existing?.status === 'paid' ? 'paid' : 'pending',
-      ...(existing?.paidAt ? { paidAt: existing.paidAt } : {}),
-      // A member added by name only has no due, so no ledger entry to point at.
-      ...(row.phone ? { ledgerEntryId: existing?.ledgerEntryId || ledgerId(splitId, row.id) } : {}),
-    }
-  })
+      nextRecipients.push(next)
 
-  const ledgerEntryIds = new Set([
-    ...nextRecipients.map((row) => row.ledgerEntryId).filter(Boolean),
-    ...(existingPage?.recipients ?? []).map((row) => row.ledgerEntryId).filter(Boolean),
-  ] as string[])
-  const ledgerSnapshots = await Promise.all([...ledgerEntryIds].map(async (entryId) => {
-    // The read rule checks the entry's own participants, so reading an entry
-    // that was never created is refused rather than returned empty.
-    try {
-      const snapshot = await getDoc(doc(database, 'ledgerEntries', entryId))
-      return [entryId, snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } as LedgerEntry : null] as const
-    } catch (error) {
-      if ((error as { code?: string }).code === 'permission-denied') return [entryId, null] as const
-      throw error
-    }
-  }))
-  const existingLedgerEntries = new Map(ledgerSnapshots)
+      const contactRef = doc(database, 'splitPages', splitId, 'contacts', id)
+      if (row.phone) {
+        transaction.set(contactRef, { recipientId: id, name: row.name, phone: toE164(row.phone), updatedAt: serverTimestamp() })
+      } else if (existing && !wasReassigned) {
+        transaction.delete(contactRef)
+      }
 
-  const batch = writeBatch(database)
-  batch.set(pageRef, {
-    title,
-    description: draft.description.trim().slice(0, 280),
-    active: Boolean(draft.active),
-    currency: 'INR',
-    ownerUid: uid,
-    ownerName: owner.name,
-    ownerUpiId: ownerUpiId || deleteField(),
-    recipients: nextRecipients,
-    totalAmount: nextRecipients.reduce((sum, row) => sum + row.amount, 0),
-    updatedAt: serverTimestamp(),
-    ...(existingSnapshot.exists() ? {} : { createdAt: serverTimestamp() }),
-  }, { merge: true })
-
-  recipients.forEach((row) => {
-    const publicRow = nextRecipients.find((candidate) => candidate.id === row.id)!
-    if (!row.phone) return
-    batch.set(doc(database, 'splitPages', splitId, 'contacts', row.id), {
-      recipientId: row.id,
-      name: row.name,
-      phone: toE164(row.phone),
-      updatedAt: serverTimestamp(),
-    })
-
-    const existingRecipient = existingRecipients.get(row.id)
-    if (existingRecipient?.status === 'paid' || !publicRow.ledgerEntryId) return
-
-    const entryId = publicRow.ledgerEntryId!
-    const entryRef = doc(database, 'ledgerEntries', entryId)
-    const existingLedgerEntry = existingLedgerEntries.get(entryId)
-    const paidAmount = publicRow.status === 'paid'
-      ? row.amount
-      : existingLedgerEntry ? entryPaidAmount(existingLedgerEntry) : 0
-    if (row.amount < paidAmount) throw new Error(`${row.name}'s share cannot be less than approved payments.`)
-    const remainingAmount = Math.max(0, row.amount - paidAmount)
-    const status = remainingAmount === 0 ? 'paid' : paidAmount > 0 ? 'partially_paid' : 'open'
-    const entry: Omit<LedgerEntry, 'id'> & Record<string, unknown> = {
-      lender: { name: owner.name, phone: toE164(owner.phone) },
-      borrower: { name: row.name, phone: toE164(row.phone) },
-      lenderPhone: toE164(owner.phone),
-      borrowerPhone: toE164(row.phone),
-      participantPhones: [toE164(owner.phone), toE164(row.phone)],
-      amount: row.amount,
-      originalAmount: row.amount,
-      paidAmount,
-      remainingAmount,
-      occasion: title,
-      method: 'Personal funds',
-      date: new Date().toISOString().slice(0, 10),
-      status,
-      createdBy: uid,
-      updatedAt: serverTimestamp(),
-    }
-    // A member imported without a phone number has no due yet; adding the
-    // number later creates it here, so key "new" off the due, not the member.
-    const ledgerExists = Boolean(existingLedgerEntry)
-    if (!ledgerExists) {
-      entry.createdAt = serverTimestamp()
-      entry.historyStarted = false
-    }
-    batch.set(entryRef, entry, { merge: ledgerExists })
-    const activityEntry = { id: entryId, ...entry } as LedgerEntry
-    const activity = activityDocument(
-      activityEntry,
-      uid,
-      owner,
-      ledgerExists ? 'due_edited' : 'due_created',
-      entryId,
-      { amount: row.amount, status },
-    )
-    batch.set(activity.ref, activity.data)
-  })
-
-  for (const oldRecipient of existingPage?.recipients || []) {
-    if (nextRecipients.some((row) => row.id === oldRecipient.id)) continue
-    batch.delete(doc(database, 'splitPages', splitId, 'contacts', oldRecipient.id))
-    // A member added by name only never had a due, so there is nothing to close.
-    const oldEntry = oldRecipient.ledgerEntryId ? existingLedgerEntries.get(oldRecipient.ledgerEntryId) : null
-    if (oldEntry && oldRecipient.status !== 'paid') {
-      const originalAmount = entryOriginalAmount(oldEntry)
-      batch.update(doc(database, 'ledgerEntries', oldEntry.id), {
-        originalAmount,
-        paidAmount: originalAmount,
-        remainingAmount: 0,
-        status: 'paid',
-        settledAt: new Date().toISOString(),
+      if (!entryId || alreadyPaid) continue
+      const entry = wasReassigned ? undefined : currentEntry
+      const paidAmount = entry ? entryPaidAmount(entry) : 0
+      if (row.amount <= paidAmount) throw new Error(`${row.name}'s share must exceed the amount already paid.`)
+      if (entry && entry.amount === row.amount && entry.occasion === occasion
+        && entry.lender.name === owner.name && entry.borrower.name === row.name) continue
+      if (entry?.review || entry?.pendingRepaymentId) throw new Error(`Resolve ${row.name}'s pending request before changing their share.`)
+      const lender = { name: owner.name, phone: toE164(owner.phone) }
+      const borrower = { name: row.name, phone: toE164(row.phone) }
+      const status = paidAmount > 0 ? 'partially_paid' : 'open'
+      const remainingAmount = Math.round((row.amount - paidAmount) * 100) / 100
+      const entryData = {
+        lender, borrower,
+        lenderPhone: lender.phone,
+        borrowerPhone: borrower.phone,
+        participantPhones: [lender.phone, borrower.phone],
+        amount: row.amount,
+        originalAmount: row.amount,
+        paidAmount,
+        remainingAmount,
+        occasion,
+        method: entry?.method ?? 'Personal funds' as const,
+        date: entry?.date ?? date,
+        status,
+        createdBy: uid,
         updatedAt: serverTimestamp(),
-      })
-      const activity = activityDocument(
-        { ...oldEntry, originalAmount, paidAmount: originalAmount, remainingAmount: 0, status: 'paid' },
-        uid,
-        owner,
-        'due_marked_paid',
-        oldEntry.id,
-        { amount: Math.max(0, originalAmount - entryPaidAmount(oldEntry)), status: 'paid' },
-      )
-      batch.set(activity.ref, activity.data)
+        ...(entry ? { splitEditedAt: serverTimestamp() } : { createdAt: serverTimestamp(), historyStarted: false }),
+      } as const
+      transaction.set(doc(database, 'ledgerEntries', entryId), entryData, { merge: Boolean(entry) })
+      // Activity reads creation and edit timestamps from the split's due rows.
+      // Separate event writes need extra rule lookups for every participant.
     }
-  }
 
-  await batch.commit()
+    for (const old of existingRecipients.values()) {
+      if (nextRecipients.some((row) => row.id === old.id)) continue
+      if (old.status === 'paid') throw new Error(`${old.name}'s paid share must stay in the split.`)
+      const entry = existingEntries.get(old.id)
+      if (entry && hasShareHistory(entry)) throw new Error(`${old.name}'s share has payment or review history and cannot be removed.`)
+      transaction.delete(doc(database, 'splitPages', splitId, 'contacts', old.id))
+      if (entry) transaction.delete(doc(database, 'ledgerEntries', entry.id))
+    }
+
+    transaction.set(pageRef, {
+      title,
+      description: draft.description.trim().slice(0, 280),
+      active: draft.active,
+      currency: 'INR',
+      ownerUid: uid,
+      ownerName: owner.name,
+      ownerUpiId: ownerUpiId || deleteField(),
+      recipients: nextRecipients,
+      totalAmount: nextRecipients.reduce((paise, row) => paise + Math.round(row.amount * 100), 0) / 100,
+      updatedAt: serverTimestamp(),
+      ...(existingPage ? {} : { createdAt: serverTimestamp() }),
+    }, { merge: true })
+  })
   return splitId
 }
 
@@ -279,8 +262,10 @@ export async function markSplitRecipientPaid(splitId: string, recipientId: strin
     if (page.ownerUid !== uid) throw new Error('Only the split owner can record an offline payment.')
     const recipient = page.recipients.find((row) => row.id === recipientId)
     if (!recipient) throw new Error('This person is no longer in the split.')
+    if (recipient.status === 'paid') return
     const entryRef = recipient.ledgerEntryId ? doc(database, 'ledgerEntries', recipient.ledgerEntryId) : null
     const entrySnapshot = entryRef ? await transaction.get(entryRef) : null
+    if (entryRef && !entrySnapshot?.exists()) throw new Error('This share’s due could not be found.')
     const paidAt = new Date().toISOString()
     transaction.update(pageRef, {
       recipients: page.recipients.map((row) => row.id === recipientId ? { ...row, status: 'paid', paidAt } : row),
@@ -288,6 +273,7 @@ export async function markSplitRecipientPaid(splitId: string, recipientId: strin
     })
     if (entryRef && entrySnapshot?.exists()) {
       const entry = { id: entrySnapshot.id, ...entrySnapshot.data() } as LedgerEntry
+      if (entry.review || entry.pendingRepaymentId) throw new Error('Resolve the pending request before recording another payment.')
       const originalAmount = entryOriginalAmount(entry)
       const remainingAmount = Math.max(0, originalAmount - entryPaidAmount(entry))
       transaction.update(entryRef, {

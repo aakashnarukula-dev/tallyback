@@ -47,6 +47,7 @@ import {
   LedgerReview,
   LedgerReviewRecord,
   normalizePhone,
+  parseIndianMobileNumber,
   PaymentScreenshot,
   PaymentMethod,
   Person,
@@ -670,16 +671,26 @@ function formatPhone(phone: string) {
   return clean.length === 10 ? clean : phone
 }
 
-let recaptchaVerifier: RecaptchaVerifier | null = null
-
-function authErrorMessage(error: unknown) {
-  const code = (error as { code?: string }).code
-  if (code === 'auth/invalid-verification-code') return 'That code is incorrect. Check the SMS and try again.'
-  if (code === 'auth/too-many-requests') return 'Too many attempts. Wait a little before trying again.'
-  if (code === 'auth/invalid-phone-number') return 'Enter a valid mobile number.'
-  if (code === 'auth/quota-exceeded') return 'The SMS limit has been reached. Try again later.'
-  if (code === 'auth/operation-not-allowed') return 'Phone sign-in still needs to be enabled in Firebase.'
-  return 'Could not complete sign-in. Check your connection and try again.'
+export function authErrorMessage(error: unknown) {
+  const { code, message } = firebaseErrorDetails(error)
+  if (/BILLING_NOT_ENABLED|BILLING_ACCOUNT_REQUIRED/.test(message) || code === 'auth/billing-not-enabled') {
+    return 'SMS sign-in is unavailable because billing is disconnected. Try Truecaller on Android or try again later.'
+  }
+  switch (code) {
+    case 'auth/invalid-verification-code': return 'That code is incorrect. Check the SMS and try again.'
+    case 'auth/code-expired':
+    case 'auth/session-expired': return 'This code has expired. Request a new one.'
+    case 'auth/too-many-requests': return 'Too many attempts. Wait a few minutes before trying again.'
+    case 'auth/invalid-phone-number': return 'Enter a valid Indian mobile number.'
+    case 'auth/quota-exceeded': return 'The SMS limit has been reached. Try again later.'
+    case 'auth/operation-not-allowed': return 'SMS sign-in is currently unavailable. Try again later.'
+    case 'auth/captcha-check-failed':
+    case 'auth/invalid-app-credential':
+    case 'auth/missing-app-credential': return 'The security check failed. Reload this page and try again.'
+    case 'auth/unauthorized-domain': return 'Open tally-back.web.app to sign in.'
+    case 'auth/network-request-failed': return 'Could not reach Firebase. Check your connection and try again.'
+    default: return 'Could not complete sign-in. Try again in a moment.'
+  }
 }
 
 function firebaseErrorDetails(error: unknown) {
@@ -707,312 +718,231 @@ function actionableFirebaseError(error: unknown, fallback: string) {
 }
 
 async function getAuthenticatedPhone(user: User, forceRefresh = false) {
-  const tokenResult = await user.getIdTokenResult(forceRefresh)
-  const claimedPhone = typeof tokenResult.claims.phone_number === 'string'
-    ? tokenResult.claims.phone_number
-    : typeof tokenResult.claims.verifiedPhone === 'string'
-      ? tokenResult.claims.verifiedPhone
-      : ''
-  const phone = user.phoneNumber || claimedPhone
-  return normalizePhone(phone).length === 10 ? toE164(phone) : ''
+  const { claims } = await user.getIdTokenResult(forceRefresh)
+  const phone = claims.phone_number ?? claims.verifiedPhone
+  return typeof phone === 'string' && /^\+91[0-9]{10}$/.test(phone) ? phone : ''
 }
 
-function LoginScreen({
-  onAuthenticated,
-}: {
-  onAuthenticated: (uid: string, person: Person) => void
-}) {
+function LoginScreen() {
   const [phone, setPhone] = useState('')
   const [code, setCode] = useState('')
   const [confirmation, setConfirmation] = useState<ConfirmationResult | null>(null)
   const [error, setError] = useState('')
   const [working, setWorking] = useState(false)
   const [truecallerWorking, setTruecallerWorking] = useState(false)
-  const [truecallerArmed, setTruecallerArmed] = useState(false)
+  const [truecaller, setTruecaller] = useState<TruecallerInit | null>(null)
+  const [resendAt, setResendAt] = useState(0)
+  const [now, setNow] = useState(0)
   const truecallerController = useRef<AbortController | null>(null)
   const otpController = useRef<AbortController | null>(null)
-  const truecallerInit = useRef<TruecallerInit | null>(null)
+  const verifier = useRef<RecaptchaVerifier | null>(null)
   const verificationAttempt = useRef('')
+  const cooldown = Math.max(0, Math.ceil((resendAt - now) / 1000))
 
   useEffect(() => {
-    if (!auth || !isFirebaseConfigured || !canAttemptAutomaticTruecaller()) return
-    const controller = new AbortController()
-    truecallerController.current = controller
-
-    prepareTruecaller().then((prepared) => {
-      if (!prepared || controller.signal.aborted) return
-      truecallerInit.current = prepared
-      setTruecallerArmed(true)
-    })
-
-    return () => {
-      controller.abort()
-      if (truecallerController.current === controller) truecallerController.current = null
-      truecallerInit.current = null
-    }
+    if (!auth || !canAttemptAutomaticTruecaller()) return
+    let mounted = true
+    void prepareTruecaller().then((prepared) => { if (mounted) setTruecaller(prepared) })
+    return () => { mounted = false }
   }, [])
 
-  useEffect(() => () => otpController.current?.abort(), [])
+  useEffect(() => () => {
+    truecallerController.current?.abort()
+    otpController.current?.abort()
+    verifier.current?.clear()
+    verifier.current = null
+  }, [])
 
-  function activateTruecaller() {
-    const prepared = truecallerInit.current
-    const controller = truecallerController.current
-    if (!prepared || !controller || controller.signal.aborted || working || confirmation) return
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [cooldown])
 
-    truecallerInit.current = null
-    setTruecallerArmed(false)
-    signInWithTruecaller({
-      prepared,
-      signal: controller.signal,
-      onLaunch: () => setTruecallerWorking(true),
-      onFallback: () => setTruecallerWorking(false),
-    }).then(async (result) => {
-      if (!result || controller.signal.aborted) return
-      const person = {
-        name: result.profile.name || result.user.displayName || 'TallyBack member',
-        phone: result.user.phoneNumber || toE164(result.profile.phone || ''),
+  async function activateTruecaller() {
+    if (!truecaller || working || truecallerWorking) return
+    const controller = new AbortController()
+    truecallerController.current = controller
+    setError('')
+    setTruecallerWorking(true)
+    try {
+      const result = await signInWithTruecaller({ prepared: truecaller, signal: controller.signal })
+      if (!result && !controller.signal.aborted) setError('Truecaller did not open. You can get a code by SMS.')
+    } catch {
+      if (!controller.signal.aborted) setError('Truecaller sign-in could not finish. You can get a code by SMS.')
+    } finally {
+      if (!controller.signal.aborted) {
+        setTruecallerWorking(false)
+        void prepareTruecaller().then((prepared) => { if (!controller.signal.aborted) setTruecaller(prepared) })
       }
-      await saveUserProfile(result.user.uid, person)
-      onAuthenticated(result.user.uid, person)
-    }).catch((truecallerError) => {
-      if ((truecallerError as Error).name !== 'AbortError') {
-        console.warn('Automatic Truecaller sign-in unavailable:', truecallerError)
-      }
-      setTruecallerWorking(false)
-    })
+    }
   }
 
   useEffect(() => {
-    if (!confirmation || code.length !== 6 || verificationAttempt.current === code) return
-
+    if (working || !confirmation || code.length !== 6 || verificationAttempt.current === code) return
     verificationAttempt.current = code
     setError('')
     setWorking(true)
-
-    confirmation.confirm(code).then(async (credential) => {
-      const existingProfile = await getUserProfile(credential.user.uid)
-      const person = {
-        name: existingProfile?.name || credential.user.displayName || 'TallyBack member',
-        phone: credential.user.phoneNumber ?? toE164(phone),
-      }
-      await saveUserProfile(credential.user.uid, person)
-      onAuthenticated(credential.user.uid, person)
-    }).catch((verificationError) => {
+    void confirmation.confirm(code).catch((verificationError) => {
       setError(authErrorMessage(verificationError))
-    }).finally(() => {
-      setWorking(false)
-    })
-  }, [code, confirmation, onAuthenticated, phone])
+    }).finally(() => setWorking(false))
+  }, [code, confirmation, working])
 
-  async function submit(event: FormEvent) {
-    event.preventDefault()
-    if (confirmation) return
+  function changeCode(nextCode: string) {
+    const normalizedCode = nextCode.replace(/[^0-9]/g, '').slice(0, 6)
+    if (normalizedCode.length === 6) otpController.current?.abort()
+    verificationAttempt.current = ''
+    setError('')
+    setCode(normalizedCode)
+  }
 
+  async function sendCode() {
+    if (working || cooldown) return
+    const requestedPhone = parseIndianMobileNumber(phone)
     setError('')
     truecallerController.current?.abort()
-    truecallerController.current = null
-    truecallerInit.current = null
-    setTruecallerArmed(false)
     setTruecallerWorking(false)
-
-    if (normalizePhone(phone).length !== 10) {
-      setError('Enter a valid 10-digit mobile number.')
+    if (!requestedPhone) {
+      setError('Enter a valid 10-digit Indian mobile number.')
+      return
+    }
+    if (!auth) {
+      setError('Firebase sign-in is unavailable.')
       return
     }
 
-    if (!auth || !isFirebaseConfigured) {
-      setError('Firebase connection is not ready yet.')
-      return
+    setWorking(true)
+    otpController.current?.abort()
+    otpController.current = null
+    if ('OTPCredential' in window && navigator.credentials) {
+      const controller = new AbortController()
+      otpController.current = controller
+      void navigator.credentials.get({
+        otp: { transport: ['sms'] },
+        signal: controller.signal,
+      } as CredentialRequestOptions & { otp: { transport: ['sms'] }; signal: AbortSignal })
+        .then((credential) => {
+          const smsCode = (credential as (Credential & { code?: string }) | null)?.code
+          if (smsCode && !controller.signal.aborted) changeCode(smsCode)
+        })
+        .catch(() => {})
     }
 
     try {
-      setWorking(true)
-      otpController.current?.abort()
-      otpController.current = null
-
-      if ('OTPCredential' in window && navigator.credentials) {
-        const controller = new AbortController()
-        otpController.current = controller
-
-        navigator.credentials.get({
-          otp: { transport: ['sms'] },
-          signal: controller.signal,
-        } as CredentialRequestOptions & {
-          otp: { transport: ['sms'] }
-          signal: AbortSignal
-        }).then((credential) => {
-          const receivedCode = (credential as (Credential & { code?: string }) | null)?.code
-            ?.replace(/[^0-9]/g, '')
-            .slice(0, 6)
-          if (receivedCode && !controller.signal.aborted) changeCode(receivedCode)
-        }).catch((otpError) => {
-          const errorName = (otpError as Error).name
-          if (errorName !== 'AbortError' && errorName !== 'NotAllowedError') {
-            console.warn('SMS code autofill unavailable:', otpError)
-          }
-        }).finally(() => {
-          if (otpController.current === controller) otpController.current = null
-        })
-      }
-
-      recaptchaVerifier?.clear()
-      recaptchaVerifier = new RecaptchaVerifier(auth, 'phone-sign-in-button', {
-        size: 'invisible',
-      })
-      const result = await signInWithPhoneNumber(auth, toE164(phone), recaptchaVerifier)
+      setCode('')
+      verificationAttempt.current = ''
+      const currentVerifier = verifier.current ?? new RecaptchaVerifier(auth, 'recaptcha-container', { size: 'invisible' })
+      verifier.current = currentVerifier
+      const result = await signInWithPhoneNumber(auth, toE164(requestedPhone), currentVerifier)
+      const sentAt = Date.now()
+      setPhone(requestedPhone)
       setConfirmation(result)
+      setNow(sentAt)
+      setResendAt(sentAt + 30_000)
     } catch (signInError) {
       otpController.current?.abort()
-      otpController.current = null
-      recaptchaVerifier?.clear()
-      recaptchaVerifier = null
+      verifier.current?.clear()
+      verifier.current = null
       setError(authErrorMessage(signInError))
     } finally {
       setWorking(false)
     }
   }
 
-  function changePhone(nextPhone: string) {
-    const normalizedPhone = nextPhone.replace(/[^0-9]/g, '').slice(0, 10)
-
-    if (confirmation && normalizedPhone !== phone) {
-      otpController.current?.abort()
-      otpController.current = null
-      setConfirmation(null)
-      setCode('')
-      verificationAttempt.current = ''
-      setError('')
-      recaptchaVerifier?.clear()
-      recaptchaVerifier = null
-    }
-
-    setPhone(normalizedPhone)
-  }
-
-  function changeCode(nextCode: string) {
-    const normalizedCode = nextCode.replace(/[^0-9]/g, '').slice(0, 6)
-    if (normalizedCode.length === 6) {
-      otpController.current?.abort()
-      otpController.current = null
-    }
-    verificationAttempt.current = ''
+  function editNumber() {
+    otpController.current?.abort()
+    setConfirmation(null)
+    setCode('')
     setError('')
-    setCode(normalizedCode)
+    setResendAt(0)
+    verificationAttempt.current = ''
   }
 
   return (
     <main className="login-page">
-      {truecallerArmed && (
-        <button
-          type="button"
-          className="truecaller-activation-layer"
-          aria-hidden="true"
-          tabIndex={-1}
-          onClick={activateTruecaller}
-        />
-      )}
-      <section className="login-story">
-        <a className="brand brand-on-dark" href="#" aria-label="TallyBack home">
-          <BrandMark />
-          <span>TallyBack</span>
-        </a>
-        <div className="login-story-copy">
-          <p className="story-kicker">Money between friends, made clear.</p>
-          <h1>Every shared expense. One clear story.</h1>
-          <div className="story-note">
-            <div className="story-note-top">
-              <Avatar person={{ name: 'Lalith', phone: '9988776655' }} />
-              <span>Lalith owes you</span>
-              <strong>{money.format(18450)}</strong>
-            </div>
-            <div className="story-line">
-              <span>Flight tickets to Goa</span>
-              <span>{money.format(8200)}</span>
-            </div>
-            <div className="story-line">
-              <span>Dinner at Burma Burma</span>
-              <span>{money.format(2450)}</span>
-            </div>
-            <div className="story-line">
-              <span>Rent advance</span>
-              <span>{money.format(7800)}</span>
-            </div>
+      <div className="login-layout">
+        <section className="login-story" aria-label="About TallyBack">
+          <div className="brand"><BrandMark /><span>TallyBack</span></div>
+          <div className="login-story-copy">
+            <h1>Shared expenses,<br />clear balances.</h1>
+            <p>Track what you owe, split expenses, and see when friends pay you back.</p>
           </div>
-        </div>
-        <p className="login-trust"><ShieldCheck size={17} /> Only people on a loan can view it.</p>
-      </section>
+          <div className="login-feature-list">
+            <div><ReceiptText size={22} /><span><strong>Dues</strong><small>See what you owe and what you’re owed.</small></span></div>
+            <div><Split size={22} /><span><strong>Splits</strong><small>Share expenses and track each person’s share.</small></span></div>
+            <div><ShieldCheck size={22} /><span><strong>Private ledgers</strong><small>Sign in with the number used on your dues.</small></span></div>
+          </div>
+        </section>
 
-      <section className="login-form-panel">
-        <form className="login-form" onSubmit={submit}>
-          <div className="mobile-brand">
-            <BrandMark />
-            <span>TallyBack</span>
-          </div>
-          {confirmation ? <p className="login-step">Check your messages</p> : null}
-          <h2>{confirmation ? 'Enter your code.' : 'Know what you owe and what you’re owed.'}</h2>
-          <p className="login-subtitle">
-            {confirmation
-              ? `We sent a 6-digit verification code to +91 ${phone.slice(0, 5)} ${phone.slice(5)}.`
-              : 'Track money people owe you and see how much you need to pay others.'}
-          </p>
-          <label>
-            Mobile number
-            <div className="phone-input">
-              <span>+91</span>
-              <input
-                value={phone}
-                onChange={(event) => changePhone(event.target.value)}
-                placeholder="98765 43210"
-                inputMode="numeric"
-                autoComplete="tel"
-              />
-            </div>
-          </label>
-          {truecallerWorking && !confirmation ? (
-            <div className="automatic-login-status" role="status" aria-live="polite">
-              <span className="automatic-login-spinner" aria-hidden="true" />
-              <div>
-                <strong>Finishing secure sign-in…</strong>
-                <span>Confirm in Truecaller to continue.</span>
-              </div>
-            </div>
-          ) : confirmation && (
-            <label>
-              Verification code
-              <div className="input-shell verification-input">
-                <ShieldCheck size={18} />
+        <section className="login-form-panel" aria-label="Sign in">
+          <form className="login-form" onSubmit={(event) => { event.preventDefault(); if (!confirmation) void sendCode() }} aria-busy={working}>
+            <div className="mobile-brand"><BrandMark /><span>TallyBack</span></div>
+            <div className="login-form-icon"><Smartphone size={27} aria-hidden="true" /></div>
+            <h2>{confirmation ? 'Enter your code' : 'Sign in to TallyBack'}</h2>
+            <p className="login-subtitle">
+              {confirmation
+                ? `We sent a 6-digit code to +91 ${phone.slice(0, 5)} ${phone.slice(5)}.`
+                : 'Use your Indian mobile number to open your shared ledger.'}
+            </p>
+            {confirmation ? (
+              <label>
+                Verification code
                 <input
                   value={code}
                   onChange={(event) => changeCode(event.target.value)}
                   placeholder="000000"
                   inputMode="numeric"
                   autoComplete="one-time-code"
-                  pattern="[0-9]*"
-                  maxLength={6}
-                  disabled={working}
-                  aria-describedby="otp-help"
                   autoFocus
+                  disabled={working}
+                  aria-describedby={error ? 'login-error' : 'otp-help'}
+                  aria-invalid={Boolean(error)}
                 />
-              </div>
-              <span id="otp-help" className="field-help" role="status" aria-live="polite">
-                {working ? 'Verifying code…' : 'Verification starts automatically after 6 digits.'}
-              </span>
-            </label>
-          )}
-          {error && <p className="form-error">{error}</p>}
-          {!truecallerWorking && !confirmation && (
-            <button
-              id="phone-sign-in-button"
-              className="primary-button login-button"
-              type="submit"
-              disabled={working}
-            >
-              {working ? 'Please wait…' : 'Text me a code'}
-            </button>
-          )}
-          <div id="recaptcha-container" />
-        </form>
-      </section>
+                <span id="otp-help" className="field-help" role="status">{working ? 'Verifying…' : 'Verification starts after 6 digits.'}</span>
+              </label>
+            ) : (
+              <label>
+                Mobile number
+                <div className="phone-input">
+                  <span>+91</span>
+                  <input
+                    type="tel"
+                    value={phone}
+                    onChange={(event) => { setPhone(event.target.value.slice(0, 26)); setError('') }}
+                    placeholder="98765 43210"
+                    inputMode="tel"
+                    autoComplete="tel-national"
+                    disabled={working}
+                    aria-describedby={error ? 'login-error' : undefined}
+                    aria-invalid={Boolean(error)}
+                  />
+                </div>
+              </label>
+            )}
+            {error && <p className="form-error" id="login-error" role="alert">{error}</p>}
+            <div className="login-actions">
+              {confirmation ? (
+                <>
+                  <button className="secondary-button" type="button" onClick={editNumber} disabled={working}>Change number</button>
+                  <button className="secondary-button" type="button" onClick={() => void sendCode()} disabled={working || cooldown > 0}>
+                    {cooldown ? `Resend in ${cooldown}s` : 'Resend code'}
+                  </button>
+                </>
+              ) : (
+                <button className="primary-button login-button" type="submit" disabled={working}>
+                  {working ? <LoaderCircle className="spin" size={18} /> : null}{working ? 'Sending…' : 'Text me a code'}
+                </button>
+              )}
+            </div>
+            {truecaller && !confirmation && (
+              <button className="secondary-button login-button" type="button" onClick={() => void activateTruecaller()} disabled={working || truecallerWorking}>
+                {truecallerWorking ? 'Waiting for Truecaller…' : 'Continue with Truecaller'}
+              </button>
+            )}
+            <div id="recaptcha-container" />
+          </form>
+        </section>
+      </div>
     </main>
   )
 }
@@ -1077,7 +1007,7 @@ export function RequiredNameModal({ onSave }: { onSave: (name: string) => Promis
         aria-describedby="required-name-description"
       >
         <div className="required-name-handle" aria-hidden="true" />
-        <p className="required-name-eyebrow">One last step</p>
+
         <h2 id="required-name-title">What should we call you?</h2>
         <p id="required-name-description" className="required-name-description">
           This name appears on dues you share with other people.
@@ -1189,7 +1119,8 @@ function AddPersonModal({
 
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (!name.trim() || normalizePhone(phone).length !== 10) {
+    const mobile = parseIndianMobileNumber(phone)
+    if (!name.trim() || !mobile) {
       setError('Add contact name and valid 10-digit mobile number.')
       return
     }
@@ -1197,7 +1128,7 @@ function AddPersonModal({
     try {
       setWorking(true)
       setError('')
-      await onSave({ name: name.trim(), phone: toE164(phone) })
+      await onSave({ name: name.trim(), phone: toE164(mobile) })
       closeSheet(true)
     } catch (saveError) {
       setError((saveError as Error).message || 'Could not save this person. Check connection and try again.')
@@ -1262,7 +1193,7 @@ function AddPersonModal({
               Mobile number
               <div className="phone-input compact">
                 <span>+91</span>
-                <input value={phone} onChange={(event) => setPhone(event.target.value.replace(/[^0-9]/g, '').slice(0, 10))} placeholder="9876543210" inputMode="numeric" autoComplete="tel" />
+                <input value={phone} onChange={(event) => setPhone(event.target.value.slice(0, 26))} placeholder="98765 43210" type="tel" inputMode="tel" autoComplete="tel-national" />
               </div>
             </label>
           </div>
@@ -2618,7 +2549,7 @@ function ReviewRequestModal({
       >
         <div className="modal-header">
           <div>
-            <p className="modal-kicker">Request a correction</p>
+
             <h2 id="review-request-title">What needs reviewing?</h2>
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Close dialog" disabled={working}>
@@ -3165,7 +3096,7 @@ export function OpenDueCard({
   resolvingRepaymentId: string | null
   onEditDue: (entry: LedgerEntry) => void
   onDeleteDue: (entry: LedgerEntry) => void
-  onOpenSplit: () => void
+  onOpenSplit: (entry: LedgerEntry) => void
   onRequestReview: (entry: LedgerEntry) => void
   onResolveReview: (review: LedgerReview, entry: LedgerEntry, decision: 'approved' | 'rejected') => void
   onRecordPayment: (entry: LedgerEntry) => void
@@ -3264,7 +3195,7 @@ export function OpenDueCard({
                 <button className="entry-action paid-claim" type="button" onClick={() => onRecordPayment(entry)}><Banknote size={16} /> Record payment</button>
               ) : null}
               {splitReference
-                ? SPLITS_ENABLED ? <button className="entry-split-action" type="button" onClick={onOpenSplit}><Split size={15} /> Manage split</button> : null
+                ? SPLITS_ENABLED ? <button className="entry-split-action" type="button" onClick={() => onOpenSplit(entry)}><Split size={15} /> Manage split</button> : null
                 : <>
                     {!review && !pendingRepayments.length ? <button className="entry-edit-action" type="button" onClick={() => onEditDue(entry)} aria-label={`Edit ${entry.occasion} due`}><Pencil size={15} /> Edit</button> : null}
                     {!hasHistory ? <button className="entry-delete-action" type="button" onClick={() => onDeleteDue(entry)} aria-label={`Delete ${entry.occasion} due`}><Trash2 size={15} /> Delete</button> : null}
@@ -3391,7 +3322,7 @@ function PersonDrawer({
   onEditDue: (entry: LedgerEntry) => void
   onDeleteContact: (person: Person) => void
   onDeleteDue: (entry: LedgerEntry) => void
-  onOpenSplit: () => void
+  onOpenSplit: (entry: LedgerEntry) => void
   onRequestReview: (entry: LedgerEntry) => void
   onResolveReview: (review: LedgerReview, entry: LedgerEntry, decision: 'approved' | 'rejected') => void
   onRecordPayment: (entry: LedgerEntry) => void
@@ -3621,24 +3552,25 @@ function PersonDrawer({
   )
 }
 
-function TallyBackApp() {
-  const [currentUser, setCurrentUser] = useState<Person | null>(null)
+function TallyBackApp({ profile }: { profile: Person }) {
+  const [currentUser, setCurrentUser] = useState(profile)
   const [entries, setEntries] = useState<LedgerEntry[]>([])
   const [contacts, setContacts] = useState<SavedContact[]>([])
-  const [authLoading, setAuthLoading] = useState(isFirebaseConfigured)
   const [dataLoading, setDataLoading] = useState(true)
   const [contactsLoading, setContactsLoading] = useState(true)
   const [activitiesLoading, setActivitiesLoading] = useState(true)
+  const [ledgerError, setLedgerError] = useState(false)
+  const [activityError, setActivityError] = useState(false)
   const [direction, setDirection] = useState<Direction>('receivable')
   const [view, setViewState] = useState<View>(() => viewFromPath(window.location.pathname))
   const [search, setSearch] = useState('')
 
-  function setView(nextView: View) {
+  function setView(nextView: View, splitId?: string) {
     setViewState(nextView)
-    const path = VIEW_PATHS[nextView]
+    const path = splitId ? `/splits/${splitId}` : VIEW_PATHS[nextView]
     if (window.location.pathname === path) return
     // An open split editor (/splits/<slug>) already belongs to Splits.
-    if (nextView === 'splits' && splitIdFromEditorPath(window.location.pathname)) return
+    if (nextView === 'splits' && !splitId && splitIdFromEditorPath(window.location.pathname)) return
     // A sheet closing as we switch leaves its history entry behind; take it over instead of stacking on it.
     if (window.history.state?.tallyBackDismissLayer) window.history.replaceState(null, '', path)
     else window.history.pushState(null, '', path)
@@ -3660,7 +3592,6 @@ function TallyBackApp() {
   const [showAddPerson, setShowAddPerson] = useState(false)
   const [addDuePerson, setAddDuePerson] = useState<Person | null>(null)
   const [editEntryTarget, setEditEntryTarget] = useState<LedgerEntry | null>(null)
-  const [importingContacts, setImportingContacts] = useState(false)
   const [reviewIntent, setReviewIntent] = useState<LedgerEntry | null>(null)
   const [reviewRecords, setReviewRecords] = useState<LedgerReviewRecord[]>([])
   const [repaymentIntent, setRepaymentIntent] = useState<{ entry: LedgerEntry; mode: 'request' | 'record' } | null>(null)
@@ -3684,7 +3615,6 @@ function TallyBackApp() {
   const pullDistanceRef = useRef(0)
   const [pullDistance, setPullDistance] = useState(0)
   const [pullRefreshing, setPullRefreshing] = useState(false)
-  const authSyncVersion = useRef(0)
   const contactPickerAvailable = canPickDeviceContacts()
 
   useEffect(() => {
@@ -3700,14 +3630,14 @@ function TallyBackApp() {
     }
 
     function handleTouchStart(event: TouchEvent) {
-      if (pullRefreshing || activeLedgerGrid.scrollTop > 0 || event.touches.length !== 1) return
+      if (pullRefreshing || window.scrollY > 0 || activeLedgerGrid.scrollTop > 0 || event.touches.length !== 1) return
       pullStartYRef.current = event.touches[0].clientY
       pullDistanceRef.current = 0
     }
 
     function handleTouchMove(event: TouchEvent) {
       if (pullRefreshing || pullStartYRef.current === null || event.touches.length !== 1) return
-      if (activeLedgerGrid.scrollTop > 0) {
+      if (window.scrollY > 0 || activeLedgerGrid.scrollTop > 0) {
         resetPull()
         return
       }
@@ -3755,60 +3685,6 @@ function TallyBackApp() {
   }, [view])
 
   useEffect(() => {
-    if (!auth) {
-      setAuthLoading(false)
-      return
-    }
-    const currentAuth = auth
-
-    return onAuthStateChanged(currentAuth, async (firebaseUser) => {
-      const syncVersion = ++authSyncVersion.current
-      if (!firebaseUser) {
-        setCurrentUser(null)
-        setProfileOpen(false)
-        setSelectedPhone(null)
-        setShowAddPerson(false)
-        setAddDuePerson(null)
-        setEditEntryTarget(null)
-        setReviewIntent(null)
-        setRepaymentIntent(null)
-        setBulkPaymentOpen(false)
-        setUpiIdModalOpen(false)
-        setMyUpiId(undefined)
-        setDeleteEntryTarget(null)
-        setDeleteContactTarget(null)
-        setAuthLoading(false)
-        return
-      }
-
-      try {
-        await ensureTruecallerLedgerClaim(firebaseUser)
-        const authenticatedPhone = await getAuthenticatedPhone(firebaseUser)
-        const profile = await getUserProfile(firebaseUser.uid)
-        if (syncVersion !== authSyncVersion.current || currentAuth.currentUser?.uid !== firebaseUser.uid) return
-        const matchingProfile = profile
-          && authenticatedPhone
-          && toE164(profile.phone) === authenticatedPhone
-          ? profile
-          : null
-        setCurrentUser(matchingProfile ? { ...matchingProfile, phone: authenticatedPhone } : {
-          name: 'My account',
-          phone: authenticatedPhone,
-        })
-      } catch (error) {
-        console.error('[auth/profile]', error)
-        if (syncVersion !== authSyncVersion.current || currentAuth.currentUser?.uid !== firebaseUser.uid) return
-        setCurrentUser({
-          name: 'My account',
-          phone: firebaseUser.phoneNumber ?? '',
-        })
-      } finally {
-        setAuthLoading(false)
-      }
-    })
-  }, [])
-
-  useEffect(() => {
     if (!currentUser) {
       setEntries([])
       setDataLoading(false)
@@ -3832,11 +3708,9 @@ function TallyBackApp() {
         console.error('[ledger/listener]', {
           code: (error as { code?: string }).code,
           message: error.message,
-          phone: toE164(currentUser.phone),
-          uid: firebaseAuth.currentUser?.uid,
         })
         setDataLoading(false)
-        setToast('Could not sync your ledger. Check the Firebase setup and try again.')
+        setLedgerError(true)
       },
     )
   }, [currentUser])
@@ -3876,6 +3750,7 @@ function TallyBackApp() {
       (error) => {
         console.error('[activity/listener]', error)
         setActivitiesLoading(false)
+        setActivityError(true)
       },
     )
   }, [currentUser])
@@ -4076,9 +3951,12 @@ function TallyBackApp() {
   const summaries = useMemo(() => {
     const queryText = search.trim().toLowerCase()
     if (!queryText) return allSummaries
+    const numberQuery = /^[+0-9() .-]+$/.test(queryText)
+      ? parseIndianMobileNumber(queryText) || queryText.replace(/\D/g, '')
+      : ''
     return allSummaries.filter((summary) => (
       summary.person.name.toLowerCase().includes(queryText)
-      || normalizePhone(summary.person.phone).includes(queryText.replace(/\D/g, ''))
+      || Boolean(numberQuery && normalizePhone(summary.person.phone).includes(numberQuery))
     ))
   }, [allSummaries, search])
 
@@ -4103,13 +3981,42 @@ function TallyBackApp() {
     })
 
     relevantEntries.forEach((entry) => {
-      if (explicitKeys.has(`due_created:${entry.id}`)) return
-      items.push({
-        id: `entry-${entry.id}`,
-        timestamp: timestampMillis(entry.createdAt ?? entry.settledAt ?? `${entry.date}T00:00:00`),
-        kind: 'entry',
-        entry,
-      })
+      if (!explicitKeys.has(`due_created:${entry.id}`)) {
+        items.push({
+          id: `entry-${entry.id}`,
+          timestamp: timestampMillis(entry.createdAt ?? entry.settledAt ?? `${entry.date}T00:00:00`),
+          kind: 'entry',
+          entry,
+        })
+      }
+      if (entry.splitEditedAt && getSplitLedgerReference(entry.id)) {
+        const timestamp = timestampMillis(entry.splitEditedAt)
+        items.push({
+          id: `split-edit-${entry.id}`,
+          timestamp,
+          kind: 'activity',
+          activity: {
+            id: `split-edit-${entry.id}`,
+            dueId: entry.id,
+            sourceId: entry.id,
+            type: 'due_edited',
+            actorUid: entry.createdBy ?? '',
+            actorPhone: entry.lender.phone,
+            actorName: entry.lender.name,
+            lender: entry.lender,
+            borrower: entry.borrower,
+            lenderPhone: entry.lender.phone,
+            borrowerPhone: entry.borrower.phone,
+            participantPhones: [entry.lender.phone, entry.borrower.phone],
+            amount: entryOriginalAmount(entry),
+            eventDate: entry.date,
+            method: entry.method,
+            note: '',
+            status: canonicalEntryStatus(entry),
+            occurredAt: entry.splitEditedAt,
+          },
+        })
+      }
     })
 
     reviewRecords.forEach((review) => {
@@ -4164,23 +4071,8 @@ function TallyBackApp() {
     return items.sort((a, b) => b.timestamp - a.timestamp)
   }, [activities, direction, relevantEntries, repaymentRequests, reviewRecords, userPhone])
 
-  function loginToFirebase(uid: string, person: Person) {
-    const firebaseUser = auth?.currentUser
-    if (!firebaseUser || firebaseUser.uid !== uid) return
-    const firebasePhone = firebaseUser.phoneNumber
-    if (firebasePhone && toE164(firebasePhone) !== toE164(person.phone)) return
-    setCurrentUser({ ...person, phone: firebasePhone || person.phone })
-  }
-
   async function logout() {
     if (auth) await signOutOfFirebase(auth)
-    setCurrentUser(null)
-    setEntries([])
-    setContacts([])
-    setReviewRecords([])
-    setRepaymentRequests([])
-    setActivities([])
-    setProfileOpen(false)
   }
 
   async function logoutAllDevices() {
@@ -4474,38 +4366,23 @@ function TallyBackApp() {
     const firebaseUser = auth?.currentUser
     if (!firebaseUser) throw new Error('Sign in required')
 
-    setImportingContacts(true)
-    try {
-      const picked = (await pickDeviceContacts()).filter((person) => normalizePhone(person.phone) !== userPhone)
-      if (!picked.length) throw new Error('No valid 10-digit mobile numbers selected.')
-      await saveContacts(firebaseUser.uid, picked, 'device')
-      const imported = picked.map((person) => ({ ...person, source: 'device' as const }))
-      setContacts((current) => {
-        const merged = new Map(current.map((contact) => [normalizePhone(contact.phone), contact]))
-        imported.forEach((contact) => merged.set(normalizePhone(contact.phone), contact))
-        return [...merged.values()]
-      })
-      setShowAddPerson(false)
-      if (imported.length === 1) setSelectedPhone(normalizePhone(imported[0].phone))
-      setDirection('receivable')
-      setToast(`${imported.length} ${imported.length === 1 ? 'contact' : 'contacts'} added.`)
-    } finally {
-      setImportingContacts(false)
-    }
+    const picked = (await pickDeviceContacts()).filter((person) => normalizePhone(person.phone) !== userPhone)
+    if (!picked.length) throw new Error('No valid 10-digit mobile numbers selected.')
+    await saveContacts(firebaseUser.uid, picked, 'device')
+    const imported = picked.map((person) => ({ ...person, source: 'device' as const }))
+    setContacts((current) => {
+      const merged = new Map(current.map((contact) => [normalizePhone(contact.phone), contact]))
+      imported.forEach((contact) => merged.set(normalizePhone(contact.phone), contact))
+      return [...merged.values()]
+    })
+    setShowAddPerson(false)
+    if (imported.length === 1) setSelectedPhone(normalizePhone(imported[0].phone))
+    setDirection('receivable')
+    setToast(`${imported.length} ${imported.length === 1 ? 'contact' : 'contacts'} added.`)
   }
 
-  async function chooseContacts() {
-    if (!canPickDeviceContacts()) {
-      setShowAddPerson(true)
-      return
-    }
-    try {
-      await importDeviceContacts()
-    } catch (error) {
-      if ((error as Error).name !== 'AbortError') {
-        setToast((error as Error).message || 'Could not open device contacts.')
-      }
-    }
+  function chooseContacts() {
+    setShowAddPerson(true)
   }
 
   function startAddDue(person: Person) {
@@ -4524,8 +4401,7 @@ function TallyBackApp() {
 
     const nextUser = { ...currentUser, name: cleanName }
     await saveUserProfile(firebaseUser.uid, nextUser)
-    await syncParticipantName(entries, firebaseUser.uid, nextUser.phone, cleanName)
-    setEntries((current) => current.map((entry) => ({
+      setEntries((current) => current.map((entry) => ({
       ...entry,
       lender: normalizePhone(entry.lender.phone) === normalizePhone(nextUser.phone)
         ? { ...entry.lender, name: cleanName }
@@ -4535,49 +4411,41 @@ function TallyBackApp() {
         : entry.borrower,
     })))
     setCurrentUser(nextUser)
+    void syncParticipantName(entries, firebaseUser.uid, nextUser.phone, cleanName).catch(() => {
+      setToast('Name saved. Some older dues could not update your display name.')
+    })
   }
 
-  const requiresProfileName = Boolean(currentUser && !hasProfileName(currentUser.name))
-
-  if (authLoading) return null
-
-  if (!currentUser) {
-    return <LoginScreen onAuthenticated={loginToFirebase} />
-  }
+  const requiresProfileName = !hasProfileName(currentUser.name)
 
   return (
-    <div className={`app-shell ${view === 'ledger' ? 'ledger-view-shell' : ''}`}>
+    <div inert={requiresProfileName} className={`app-shell ${view === 'ledger' ? 'ledger-view-shell' : ''}`}>
       {requiresProfileName
         ? createPortal(<RequiredNameModal onSave={saveRequiredProfileName} />, document.body)
         : null}
       <aside className="sidebar">
-        <a className="brand" href="#" aria-label="TallyBack home">
+        <a className="brand rail-brand" href="/dues" aria-label="TallyBack home" onClick={(event) => { event.preventDefault(); setView('ledger') }}>
           <BrandMark />
-          <span>TallyBack</span>
         </a>
         <nav className="side-nav" aria-label="Primary navigation">
-          <button className={view === 'ledger' ? 'active' : ''} onClick={() => setView('ledger')}>
-            <ReceiptText size={19} /> Dues
-          </button>
-          {SPLITS_ENABLED ? (
-            <button className={view === 'splits' ? 'active' : ''} onClick={() => setView('splits')}>
-              <Split size={19} /> Splits
+          {([
+            ['ledger', 'Dues', ReceiptText],
+            ...(SPLITS_ENABLED ? [['splits', 'Splits', Split] as const] : []),
+            ['activity', 'Activity', History],
+          ] as const).map(([target, label, Icon]) => (
+            <button key={target} type="button" className={view === target ? 'active' : ''} aria-current={view === target ? 'page' : undefined} onClick={() => setView(target)}>
+              <span className="nav-indicator"><Icon size={21} aria-hidden="true" /></span><span>{label}</span>
             </button>
-          ) : null}
-          <button className={view === 'activity' ? 'active' : ''} onClick={() => setView('activity')}>
-            <History size={19} /> Activity
-          </button>
+          ))}
         </nav>
-        <div className="sidebar-card">
-          <Contact size={18} />
-          <p><strong>One person, one ledger</strong>Keep every due and payment proof together.</p>
-        </div>
-        <p className="sidebar-foot">Synced securely with Firebase</p>
       </aside>
 
       <main className="main-content">
         <header className="topbar">
-          <div className="mobile-logo"><BrandMark /><span>TallyBack</span></div>
+          <div className="page-title">
+            <span className="topbar-brand-mark"><BrandMark /></span>
+            <h1>{view === 'ledger' ? 'Dues' : view === 'splits' ? 'Splits' : 'Activity'}</h1>
+          </div>
           <div className="topbar-actions">
             <button
               className={`icon-button notification-button ${incomingReviewEntries.length + incomingRepayments.length ? 'has-notifications' : ''}`}
@@ -4623,39 +4491,35 @@ function TallyBackApp() {
           <section className="ledger-column">
             {view === 'ledger' ? (
               <section className="people-workspace">
-                <div className="balance-switch people-balance-switch" role="tablist" aria-label="Choose ledger side">
-                  <button role="tab" aria-selected={direction === 'receivable'} className={`receive ${direction === 'receivable' ? 'active' : ''}`} onClick={() => setDirection('receivable')}>
-                    <span className="switch-icon"><ArrowDownLeft size={19} /></span>
-                    <span><small>People who owe you</small><strong>{ledgerLoading ? <SkeletonBar width={84} height={16} /> : money.format(ledgerTotals.receivable)}</strong></span>
-                  </button>
-                  <button role="tab" aria-selected={direction === 'payable'} className={`pay ${direction === 'payable' ? 'active' : ''}`} onClick={() => setDirection('payable')}>
-                    <span className="switch-icon"><ArrowUpRight size={19} /></span>
-                    <span><small>People you owe</small><strong>{ledgerLoading ? <SkeletonBar width={84} height={16} /> : money.format(ledgerTotals.payable)}</strong></span>
-                  </button>
+                <div className="balance-overview" aria-label="Outstanding balances">
+                  <div className="balance-tile receive">
+                    <span className="switch-icon"><ArrowDownLeft size={23} aria-hidden="true" /></span>
+                    <span>To receive</span>
+                    <strong>{ledgerLoading ? <SkeletonBar width={110} height={29} /> : ledgerError ? 'Unavailable' : money.format(ledgerTotals.receivable)}</strong>
+                  </div>
+                  <div className="balance-tile pay">
+                    <span className="switch-icon"><ArrowUpRight size={23} aria-hidden="true" /></span>
+                    <span>To pay</span>
+                    <strong>{ledgerLoading ? <SkeletonBar width={110} height={29} /> : ledgerError ? 'Unavailable' : money.format(ledgerTotals.payable)}</strong>
+                  </div>
                 </div>
-
                 <div className="people-toolbar">
-                  <div className="people-toolbar-summary">
-                    <div>
-                      <h2>{direction === 'receivable' ? 'People who owe you' : 'People you owe'}</h2>
-                      <p>{ledgerLoading ? <SkeletonBar width={52} height={9} /> : `${allSummaries.length} ${allSummaries.length <= 1 ? 'person' : 'people'}`}</p>
-                    </div>
-                    <div className={`people-toolbar-total ${direction}`}>
-                      <span>{direction === 'receivable' ? 'Total to receive' : 'Total to pay'}</span>
-                      <strong>{ledgerLoading ? <SkeletonBar width={96} height={20} /> : money.format(direction === 'receivable' ? ledgerTotals.receivable : ledgerTotals.payable)}</strong>
-                    </div>
+                  <div className="people-toolbar-heading">
+                    <h2>People</h2>
+                    {direction === 'receivable' ? (
+                      <button className="primary-button add-person-inline" type="button" onClick={chooseContacts}><Plus size={19} aria-hidden="true" /> Add person</button>
+                    ) : null}
                   </div>
                   <div className="people-toolbar-actions">
+                    <div className="segmented-toggle" role="group" aria-label="Ledger direction">
+                      <button type="button" aria-pressed={direction === 'receivable'} onClick={() => setDirection('receivable')}>To receive</button>
+                      <button type="button" aria-pressed={direction === 'payable'} onClick={() => setDirection('payable')}>To pay</button>
+                    </div>
                     <label className="people-search">
                       <Search size={17} />
-                      <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name or number" />
+                      <input type="search" aria-label="Search people" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name or number" />
                     </label>
-                    {direction === 'receivable' && !ledgerLoading && allSummaries.length > 0 ? (
-                      <button className="add-person-inline" type="button" onClick={chooseContacts} disabled={importingContacts}>
-                        <Contact size={17} />
-                        <span>{importingContacts ? 'Opening…' : 'Add person'}</span>
-                      </button>
-                    ) : null}
+
                   </div>
                 </div>
 
@@ -4676,7 +4540,7 @@ function TallyBackApp() {
                     </div>
                   ) : null}
                   {ledgerLoading ? <SkeletonList variant="person" label="Syncing people and dues" /> : null}
-                  {!ledgerLoading && summaries.map((summary) => {
+                  {!ledgerLoading && !ledgerError && summaries.map((summary) => {
                     return (
                       <article className="contact-ledger-card" key={summary.person.phone}>
                         <button className="contact-ledger-main" type="button" onClick={() => setSelectedPhone(normalizePhone(summary.person.phone))}>
@@ -4686,9 +4550,9 @@ function TallyBackApp() {
                             <small>{formatPhone(summary.person.phone)}</small>
                           </span>
                           <span className="contact-ledger-amount">
-                            <strong className={direction === 'payable' ? 'amount-negative' : ''}>{summary.openCount ? money.format(summary.total) : 'No dues'}</strong>
+                            <strong className={direction === 'payable' ? 'amount-negative' : ''}>{summary.openCount ? money.format(summary.total) : 'No open dues'}</strong>
                             <small className={summary.pendingCount ? 'has-pending' : ''}>
-                              {summary.openCount ? `${summary.openCount} open` : 'Ready when needed'}
+                              {summary.openCount ? `${summary.openCount} open` : ''}
                               {summary.pendingCount
                                 ? ` · ${summary.pendingCount} ${direction === 'receivable' ? 'to review' : 'awaiting approval'}`
                                 : ''}
@@ -4698,7 +4562,8 @@ function TallyBackApp() {
                       </article>
                     )
                   })}
-                  {!ledgerLoading && summaries.length === 0 ? (
+                  {ledgerError && <div className="people-empty-state" role="alert"><AlertTriangle size={25} /><strong>Could not sync your dues</strong><button className="secondary-button" onClick={() => window.location.reload()}>Try again</button></div>}
+                  {!ledgerLoading && !ledgerError && summaries.length === 0 ? (
                     <div className={`people-empty-state ${!search && direction === 'receivable' ? 'compact' : ''}`}>
                       {search || direction === 'payable' ? <span><Contact size={25} /></span> : null}
                       {search ? (
@@ -4713,7 +4578,7 @@ function TallyBackApp() {
                         </>
                       ) : null}
                       {!search && direction === 'receivable' ? (
-                        <button className="primary-button" type="button" onClick={chooseContacts}><Contact size={17} /> {contactPickerAvailable ? 'Choose contacts' : 'Add person'}</button>
+                        <><span className="empty-icon"><Contact size={24} /></span><h3>No people yet</h3><p>Add a person by their mobile number to create a shared due.</p></>
                       ) : null}
                     </div>
                   ) : null}
@@ -4721,11 +4586,12 @@ function TallyBackApp() {
               </section>
             ) : view === 'activity' ? (
               <section className="activity-view">
-                <div className="activity-tabs">
-                  <button className={direction === 'receivable' ? 'active' : ''} onClick={() => setDirection('receivable')}>To receive</button>
-                  <button className={direction === 'payable' ? 'active' : ''} onClick={() => setDirection('payable')}>To pay</button>
+                <div className="activity-tabs segmented-toggle" role="group" aria-label="Activity direction">
+                  <button type="button" aria-pressed={direction === 'receivable'} onClick={() => setDirection('receivable')}>To receive</button>
+                  <button type="button" aria-pressed={direction === 'payable'} onClick={() => setDirection('payable')}>To pay</button>
                 </div>
                 <div className="activity-list">
+                  {activityError && <div className="sync-error" role="alert">Some activity could not sync. <button className="secondary-button" onClick={() => window.location.reload()}>Try again</button></div>}
                   {activityLoading ? <SkeletonList variant="activity" label="Loading activity" /> : null}
                   {!activityLoading && !activityItems.length ? (
                     <div className="activity-empty-state">
@@ -4859,11 +4725,7 @@ function TallyBackApp() {
         </div>
       </main>
 
-      <nav className={`mobile-nav ${SPLITS_ENABLED ? '' : 'splits-disabled'}`} aria-label="Mobile navigation">
-        <button className={view === 'ledger' ? 'active' : ''} onClick={() => setView('ledger')}><ReceiptText size={20} /><span>Dues</span></button>
-        {SPLITS_ENABLED ? <button className={view === 'splits' ? 'active' : ''} onClick={() => setView('splits')}><Split size={20} /><span>Splits</span></button> : null}
-        <button className={view === 'activity' ? 'active' : ''} onClick={() => setView('activity')}><History size={20} /><span>Activity</span></button>
-      </nav>
+
 
       {showAddPerson ? <AddPersonModal onClose={() => setShowAddPerson(false)} onSave={addManualContact} onImport={importDeviceContacts} contactPickerAvailable={contactPickerAvailable} /> : null}
       {selectedSummary && <PersonDrawer
@@ -4879,10 +4741,10 @@ function TallyBackApp() {
         onEditDue={setEditEntryTarget}
         onDeleteContact={setDeleteContactTarget}
         onDeleteDue={setDeleteEntryTarget}
-        onOpenSplit={() => {
+        onOpenSplit={(entry) => {
           if (!SPLITS_ENABLED) return
           setSelectedPhone(null)
-          setView('splits')
+          setView('splits', getSplitLedgerReference(entry.id)?.splitId)
         }}
         onRequestReview={setReviewIntent}
         onResolveReview={resolveReview}
@@ -4935,6 +4797,67 @@ function TallyBackApp() {
   )
 }
 
+function SignedInApp() {
+  const [session, setSession] = useState<{ uid: string; profile: Person } | null>(null)
+  const [loading, setLoading] = useState(isFirebaseConfigured)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    if (!auth) return
+    const firebaseAuth = auth
+    let version = 0
+    const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+      const current = ++version
+      function isCurrent() {
+        return version === current && firebaseAuth.currentUser === user
+      }
+      setSession(null)
+      setError('')
+      setLoading(Boolean(user))
+      if (!user) return
+      try {
+        let phone = await getAuthenticatedPhone(user)
+        if (!phone) {
+          await ensureTruecallerLedgerClaim(user)
+          phone = await getAuthenticatedPhone(user)
+        }
+        if (!phone) throw new Error('Missing verified phone')
+        const profile = await getUserProfile(user.uid)
+        if (!isCurrent()) return
+        const name = profile && parseIndianMobileNumber(profile.phone) === parseIndianMobileNumber(phone)
+          ? profile.name
+          : user.displayName ?? ''
+        setSession({ uid: user.uid, profile: { name, phone } })
+      } catch (profileError) {
+        if (!isCurrent()) return
+        console.error('[auth/profile]', firebaseErrorDetails(profileError).code)
+        setError('Could not open your account. Try again or sign in with your mobile number again.')
+      } finally {
+        if (isCurrent()) setLoading(false)
+      }
+    })
+    return () => { version += 1; unsubscribe() }
+  }, [attempt])
+
+  if (loading) {
+    return <main className="split-public-state" role="status"><LoaderCircle className="spin" size={25} /> Opening TallyBack…</main>
+  }
+  if (error) {
+    return (
+      <main className="split-public-state">
+        <BrandMark />
+        <h1>Account unavailable</h1>
+        <p role="alert">{error}</p>
+        <button className="primary-button" onClick={() => setAttempt((previous) => previous + 1)}>Try again</button>
+        <button className="secondary-button" onClick={() => { if (auth) void signOutOfFirebase(auth) }}>Sign out</button>
+      </main>
+    )
+  }
+  if (!session) return <LoginScreen />
+  return <TallyBackApp key={`${session.uid}:${session.profile.phone}`} profile={session.profile} />
+}
+
 function App() {
   const match = window.location.pathname.match(/^\/split\/([a-z0-9-]+)\/?$/i)
   if (match) return (
@@ -4942,7 +4865,7 @@ function App() {
       <SplitPublicPage splitId={match[1]} />
     </Suspense>
   )
-  return <TallyBackApp />
+  return <SignedInApp />
 }
 
 export default App

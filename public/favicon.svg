@@ -1,5 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="20" fill="#29413d"/>
-  <rect x="15" y="18" width="34" height="10" rx="5" fill="#9acdc1" transform="rotate(-12 32 23)"/>
-  <rect x="15" y="36" width="34" height="10" rx="5" fill="#fffdf8" transform="rotate(-12 32 41)"/>
+  <style>
+    .background { fill: #214ca3; }
+    .mark { fill: #fff; }
+    @media (prefers-color-scheme: dark) {
+      .background { fill: #b5c9ff; }
+      .mark { fill: #122d61; }
+    }
+  </style>
+  <rect width="64" height="64" rx="21" class="background"/>
+  <rect x="16" y="22" width="32" height="7" rx="3.5" class="mark" opacity=".59" transform="rotate(-13 32 25.5)"/>
+  <rect x="16" y="34" width="32" height="7" rx="3.5" class="mark" transform="rotate(-13 32 37.5)"/>
 </svg>

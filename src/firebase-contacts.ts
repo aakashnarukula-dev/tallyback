@@ -7,7 +7,7 @@ import {
   setDoc,
   writeBatch,
 } from 'firebase/firestore'
-import { normalizePhone, Person, SavedContact } from './data'
+import { normalizePhone, parseIndianMobileNumber, Person, SavedContact } from './data'
 import { db } from './firebase'
 import { toE164 } from './firebase-ledger'
 
@@ -29,14 +29,6 @@ function requireDatabase() {
   return db
 }
 
-function indianMobileNumber(value: string) {
-  const digits = value.replace(/\D/g, '')
-  if (digits.length === 10) return digits
-  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1)
-  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2)
-  return ''
-}
-
 export function canPickDeviceContacts() {
   return Boolean((navigator as ContactNavigator).contacts)
 }
@@ -51,7 +43,7 @@ export async function pickDeviceContacts(): Promise<Person[]> {
   selected.forEach((contact) => {
     const name = contact.name?.find((value) => value.trim())?.trim().slice(0, 120)
     contact.tel?.forEach((telephone) => {
-      const phone = indianMobileNumber(telephone)
+      const phone = parseIndianMobileNumber(telephone)
       if (!phone) return
       people.set(phone, {
         name: name || `Contact ${phone.slice(-4)}`,

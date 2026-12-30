@@ -13,7 +13,7 @@ vi.mock('../src/firebase-splits', async () => {
     newRecipient: () => ({ id: Math.random().toString(36), name: '', phone: '', amount: '', status: 'pending' }),
     saveSplitPage: vi.fn(),
     subscribeOwnedSplits: (_uid: string, onChange: (pages: unknown[]) => void) => { onChange([page]); return () => {} },
-    subscribeSplitContacts: () => () => {},
+    subscribeSplitContacts: (_splitId: string, onChange: (rows: object) => void) => { onChange({}); return () => {} },
   }
 })
 

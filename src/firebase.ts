@@ -1,7 +1,7 @@
 import { FirebaseApp, getApps, initializeApp } from 'firebase/app'
-import { Auth, getAuth } from 'firebase/auth'
-import { Firestore, getFirestore } from 'firebase/firestore'
-import { FirebaseStorage, getStorage } from 'firebase/storage'
+import { Auth, connectAuthEmulator, getAuth } from 'firebase/auth'
+import { Firestore, connectFirestoreEmulator, getFirestore } from 'firebase/firestore'
+import { FirebaseStorage, connectStorageEmulator, getStorage } from 'firebase/storage'
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -30,5 +30,11 @@ export const db: Firestore | null = app ? getFirestore(app) : null
 export const storage: FirebaseStorage | null = app && firebaseConfig.storageBucket
   ? getStorage(app, `gs://${firebaseConfig.storageBucket}`)
   : null
+
+if (import.meta.env.DEV && import.meta.env.VITE_FIREBASE_EMULATORS === 'true' && auth && db && storage) {
+  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true })
+  connectFirestoreEmulator(db, '127.0.0.1', 8080)
+  connectStorageEmulator(storage, '127.0.0.1', 9299)
+}
 
 if (auth) auth.useDeviceLanguage()
