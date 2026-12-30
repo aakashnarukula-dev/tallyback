@@ -59,7 +59,10 @@ const outgoing = /\b(?:debited|you paid|you sent|you (?:have )?transferred|paid 
 // charge includes a fee that the recipient didn't receive.
 export function parseTuition(body: string, subject: string, date: string): Transfer | null {
   const text = body.replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '').replace(/\s+/g, ' ').trim()
-  if (unsafe.test(text) || /\brefund(?:ed)?\b/i.test(text)) return null
+  // The fee notice mentions "cost of processing". Keep checking the
+  // rest of the receipt, including any warnings after that disclosure.
+  const statusText = text.replace(/\bcost of processing\b/gi, ' ')
+  if (unsafe.test(statusText) || /\brefund(?:ed)?\b/i.test(text)) return null
   const recipient = text.match(/\bhome tuition fee for\s*:?\s*(?:\+?91[\s-]*)?[x*]{4,8}(\d{4})\b/i)
   const reference = text.match(/\btxn\.?\s*id\s*:?\s*([a-z\d]{8,40})\b/i)?.[1]
   if (!recipient || !reference || !/\d/.test(reference) ||
@@ -73,7 +76,8 @@ export function parseTuition(body: string, subject: string, date: string): Trans
   }
   const total = paise(subject, /^home tuition fee of/i)
   const amount = paise(text, /\btransfer amount\b/i)
-  const fee = paise(text, /\bconvenience fee(?: inclusive of gst)?(?:\s*\[c\])?/i)
+  // Only monetary rows count. The footer also explains the convenience fee.
+  const fee = paise(text, /\bconvenience fee(?: inclusive of gst)?(?:\s*\[c\])?(?=\s*:?\s*(?:₹|INR|Rs\.?))/i)
   if (!/is successful\s*$/i.test(subject) || !(amount > 0 && total <= 10000000000) || amount + fee !== total) return null
   return { direction: 'debit', method: 'Credit card', date, amount: amount / 100, context: '',
     reference: reference.toUpperCase(), tuition: {suffix: recipient[1], fee: fee / 100},

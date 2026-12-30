@@ -144,7 +144,13 @@ export function extract(message: Message) {
   const results = header(payload, 'authentication-results').toLowerCase()
   if (!bank || !/^\s*mx\.google\.com;/.test(results) || !results.split(';').some(result =>
     /\bdmarc=pass\b/.test(result) && result.match(/header\.from=([\w.-]+)/)?.[1] === from)) return
-  const subject = header(payload, 'subject')
+  let subject = header(payload, 'subject').trim()
+  // Some Indus receipts carry the rupee sign in an RFC 2047 encoded word.
+  const encoded = tuition && subject.match(/^=\?utf-8\?b\?([a-z0-9+/=]+)\?=$/i)
+  if (encoded) {
+    try { subject = new TextDecoder('utf-8', { fatal: true }).decode(bytes(encoded[1])) }
+    catch { return }
+  }
   if (/^(?:re|fw|fwd):|otp|verification code|statement|offer|pending|failed|declined|refund|reversal|unsuccessful|request for|mandate|credit card/i.test(subject)) return
   const parts = flatten(payload)
   const bodies = ['text/plain','text/html'].map(type => parts.find(part => part.mimeType === type && !part.filename && part.body?.data))

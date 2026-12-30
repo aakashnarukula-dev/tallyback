@@ -214,6 +214,31 @@ describe('Home tuition receipts', () => {
       {name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=indusappstore.com'},
     ], body: {data: btoa('<table><tr><td>' + content.replaceAll('₹','&#8377;') + '</td></tr></table>')} },
   })
+  const disclosure = ' [C] Convenience fee is charged for payments via credit cards or debit cards to cover the cost of processing.'
+  it('distinguishes a fee explanation from a second charge or a processing status', () => {
+    const expected = {amount:1000, tuition:{suffix:'0002',fee:15.8}}
+    const rows = body.replace('Amount ₹', 'Amount : ₹').replace('[c] ₹', '[c] : ₹')
+    expect(extract(receipt(rows + disclosure))?.transfer).toMatchObject(expected)
+    expect(extract(receipt(rows + ' Cost of processing.'))?.transfer).toMatchObject(expected)
+    expect(extract(receipt(rows + ' Convenience fee is charged.'))?.transfer).toMatchObject(expected)
+    for (const warning of ['Processing', 'Payment still processing', 'Refund pending',
+      'Payment reversed', 'Convenience fee : ₹1', 'Transfer amount ₹1000']) {
+      expect(extract(receipt(rows + disclosure + ' ' + warning))).toBeUndefined()
+    }
+  })
+  it('handles Gmail multipart receipts with UTF-8 encoded subject and a PDF', () => {
+    const title = '=?UTF-8?B?' + Buffer.from(subject).toString('base64') + '?='
+    const original = receipt(body + disclosure, title)
+    const mail = { ...original, payload:{headers:original.payload.headers, mimeType:'multipart/mixed', parts:[
+      {mimeType:'multipart/alternative',parts:[
+        {mimeType:'text/plain',body:{data:Buffer.from(body + disclosure).toString('base64url')}},
+        {mimeType:'text/html',body:original.payload.body},
+      ]},
+      {mimeType:'application/pdf',filename:'PaymentReceipt.pdf',body:{attachmentId:'fake'}},
+    ]}}
+    expect(extract(mail)?.transfer).toMatchObject({amount:1000, tuition:{fee:15.8}})
+    expect(extract(receipt(body, '=?UTF-8?B?bad?='))).toBeUndefined()
+  })
   it('uses the transfer only and requires explicit selection even for one matching suffix', async () => {
     const parsed = extract(receipt())!.transfer
     expect(parsed).toMatchObject({direction:'debit', amount:1000, method:'Credit card', tuition:{fee:15.8,suffix:'0002'}})
